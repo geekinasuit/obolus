@@ -107,17 +107,26 @@ environment's secret; no agent handles the key. Each run moves about 0.001 testn
 
 Design talks carried for Milestone 4: none needed.
 
-## Milestone 4 — Deployable by someone else (proposed)
+## Milestone 4 — Deployable by someone else (in progress)
 
 **Demo:** someone who is not one of the gateway's authors downloads a release binary, follows the
 README, points it at an `https://` testnet facilitator, and completes a paid round trip.
 
+Epic: [#153](https://github.com/geekinasuit/obolus/issues/153).
+
 Builds:
 
 - escaping operator text by construction rather than per call site
-  ([#94](https://github.com/geekinasuit/obolus/issues/94)), bounding the facilitator's strings in a
+  ([#94](https://github.com/geekinasuit/obolus/issues/94)), escaping the two log lines that wrote
+  facilitator and client text raw ([#154](https://github.com/geekinasuit/obolus/issues/154),
+  [#158](https://github.com/geekinasuit/obolus/issues/158)), bounding the facilitator's strings in a
   receipt ([#95](https://github.com/geekinasuit/obolus/issues/95)), and escaping bidirectional
   controls in telemetry ([#124](https://github.com/geekinasuit/obolus/issues/124));
+- keeping credentials out of URLs and speaking TLS to backends: a facilitator credential read from a
+  key file ([#143](https://github.com/geekinasuit/obolus/issues/143)) and `https://` backend origins
+  ([#144](https://github.com/geekinasuit/obolus/issues/144));
+- a README walk-through from the release binary to a paid round trip, checked against the released
+  binary ([#152](https://github.com/geekinasuit/obolus/issues/152)), which is what the demo runs;
 - the configuration bugs that would confuse a new operator
   ([#127](https://github.com/geekinasuit/obolus/issues/127),
   [#128](https://github.com/geekinasuit/obolus/issues/128),
