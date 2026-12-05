@@ -454,16 +454,22 @@ pub enum PricingConfigError {
     BadMargin { value: String },
 
     /// `cost-plus` is selected alongside the multi-chain `OBOLUS_ACCEPTS`. A declared cost is in
-    /// atomic units of one asset; the several networks `OBOLUS_ACCEPTS` advertises carry different
-    /// assets and decimals, so a cost is ambiguous across them. Per-*backend* cost is supported;
-    /// per-*network* (cross-asset) cost is later work — it needs a reference cost unit plus a
-    /// per-network conversion — so this combination is deliberately refused.
+    /// atomic units of one asset; networks whose assets have different decimals would read one cost
+    /// as different amounts. Per-*backend* cost is supported; per-*network* (cross-asset) cost is
+    /// later work — it needs a reference cost unit plus a per-network conversion — so this
+    /// combination is deliberately refused.
+    ///
+    /// Refused whatever the array's length, as [`TokenMultiChain`] is: `OBOLUS_ACCEPTS` is the
+    /// multi-chain configuration, and a single chain is configured with the single-chain variables.
+    ///
+    /// [`TokenMultiChain`]: PricingConfigError::TokenMultiChain
     #[error(
-        "OBOLUS_PRICING is \"cost-plus\" and OBOLUS_ACCEPTS is set. A cost-plus cost is in atomic \
-         units of a single asset, and the several networks OBOLUS_ACCEPTS advertises carry \
-         different assets and decimals, so one cost is ambiguous across them — multi-chain \
-         cost-plus pricing is not supported yet. Unset OBOLUS_ACCEPTS to price a single chain with \
-         cost-plus, or unset OBOLUS_PRICING to advertise each entry's own amount."
+        "OBOLUS_PRICING is \"cost-plus\" and OBOLUS_ACCEPTS is set. OBOLUS_ACCEPTS is the \
+         multi-chain configuration, and cost-plus pricing supports a single chain only: a cost is \
+         in atomic units of one asset, so across networks whose assets have different decimals one \
+         cost would mean different amounts. Configure the one chain with OBOLUS_NETWORK / \
+         OBOLUS_ASSET / OBOLUS_PAY_TO / OBOLUS_EXTRA instead of OBOLUS_ACCEPTS, or unset \
+         OBOLUS_PRICING to advertise each entry's own amount."
     )]
     CostPlusMultiChain,
 
@@ -1597,6 +1603,25 @@ mod tests {
         ]))
         .unwrap_err();
         assert_eq!(err, PricingConfigError::CostPlusMultiChain);
+    }
+
+    #[test]
+    fn cost_plus_alongside_a_one_entry_obolus_accepts_is_refused_with_a_message_true_of_it() {
+        // Refused on presence, so the message must not tell an operator with one entry that they
+        // advertise several networks.
+        let one_entry = r#"[{"network":"eip155:84532","asset":"0xA","payTo":"0xP","amount":"1000"}]"#;
+        let err = select_pricing(env(&[
+            ("OBOLUS_PRICING", "cost-plus"),
+            ("OBOLUS_ACCEPTS", one_entry),
+            ("OBOLUS_UPSTREAM_COST", "1000"),
+            ("OBOLUS_MARGIN_BPS", "2500"),
+        ]))
+        .unwrap_err();
+        assert_eq!(err, PricingConfigError::CostPlusMultiChain);
+        let message = err.to_string();
+        assert!(message.contains("OBOLUS_ACCEPTS is the multi-chain configuration"), "{message}");
+        assert!(message.contains("OBOLUS_NETWORK / OBOLUS_ASSET / OBOLUS_PAY_TO"), "{message}");
+        assert!(!message.contains("several networks"), "{message}");
     }
 
     #[test]
