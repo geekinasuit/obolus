@@ -51,7 +51,8 @@ use std::sync::Arc;
 use obolus::arming::{check_arming, legible, RedactedUrl, PLACEHOLDER_NETWORK};
 use obolus::backends::{Backends, Kind};
 use obolus::config::{
-    parse_accepts, parse_extra, select_max_output_tokens, superseded_single_chain_vars,
+    parse_accepts, parse_extra, refuse_non_utf8_vars, select_max_output_tokens,
+    superseded_single_chain_vars,
     validated_option, EntryDefect, SharedOffer, EXTRA_VAR,
 };
 use obolus::gateway::{router, Access, Gateway};
@@ -230,6 +231,9 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    // Before anything reads the environment: a value that is set but not valid UTF-8 refuses here,
+    // by name, rather than reading as unset at whichever `std::env::var` meets it first (#128).
+    refuse_non_utf8_vars(std::env::vars_os())?;
     let addr: SocketAddr = env_or("OBOLUS_ADDR", DEFAULT_ADDR)?.parse()?;
     let dev = config::from_env(|key| std::env::var(key).ok())?;
     // The same output cap `obolus` enforces, through the same door, so a client that works against
@@ -319,7 +323,8 @@ async fn main() -> anyhow::Result<()> {
     // No arming override exists here, and a flag that silently does nothing is worse than one that
     // is absent: an operator who sets it believes they have armed something.
     // `var_os`, not `var`: a non-UTF-8 value is still a value that is set, and `var` reports it as
-    // an error that a presence test would read as absent.
+    // an error that a presence test would read as absent. `refuse_non_utf8_vars` near the top of
+    // `main` refuses such a value first, so here it is a backstop against a reordering.
     if std::env::var_os("OBOLUS_ALLOW_MAINNET").is_some() {
         anyhow::bail!(
             "OBOLUS_ALLOW_MAINNET is set, and this binary has no arming override. \

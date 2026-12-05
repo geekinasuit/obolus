@@ -467,11 +467,26 @@ fn a_non_utf8_arming_value_is_still_refused() {
     use std::os::unix::ffi::OsStrExt;
     // "Set at all" has to include a value `std::env::var` cannot return: read through that
     // function, a non-UTF-8 value is an error, and an error read as "absent" would let the one
-    // value shape this refusal cannot see boot clean on a testnet configuration.
+    // value shape this refusal cannot see boot clean on a testnet configuration. The startup check
+    // for unreadable OBOLUS_* values (#128) is what refuses it now, before the arming refusal runs.
     let value = std::ffi::OsStr::from_bytes(b"1\xff");
     let run = run_os(&[("OBOLUS_ALLOW_MAINNET", value)]);
 
-    run.must_say("this binary has no arming override");
+    run.must_say("set but not valid UTF-8");
+    run.must_say("\"OBOLUS_ALLOW_MAINNET\"");
+    run.must_have_refused_during_startup();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_non_utf8_value_refuses_by_name_rather_than_reading_as_unset() {
+    use std::os::unix::ffi::OsStrExt;
+    // Read as unset, a non-UTF-8 settle mode would silently take `succeed` (#128).
+    let value = std::ffi::OsStr::from_bytes(b"unavailable\xff");
+    let run = run_os(&[("OBOLUS_DEV_SETTLE", value)]);
+
+    run.must_say("set but not valid UTF-8");
+    run.must_say("\"OBOLUS_DEV_SETTLE\"");
     run.must_have_refused_during_startup();
 }
 

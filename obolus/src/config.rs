@@ -1035,9 +1035,91 @@ pub fn select_max_output_tokens<F: Fn(&str) -> Option<String>>(
     }
 }
 
+/// The prefix every variable either binary reads shares.
+pub const ENV_PREFIX: &str = "OBOLUS_";
+
+/// One or more `OBOLUS_*` variables are set to a value that is not valid UTF-8.
+///
+/// `std::env::var` reports such a value as an error, and most reads treat any error as "unset", so
+/// without this check the variable would silently take its default: set, unreadable, and nothing
+/// said (#128). Names every offender, rendered with [`legible`] since a name could itself carry
+/// anything.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[error(
+    "{} set but not valid UTF-8, so it cannot be read: {}. Every OBOLUS_* value is text, and one \
+     that cannot be read is refused rather than taken as unset. Fix the value, or unset it.",
+    if .names.len() == 1 { "this variable is" } else { "these variables are" },
+    .names.iter().map(|n| legible(n)).collect::<Vec<_>>().join(", ")
+)]
+pub struct NonUtf8Vars {
+    /// The offending names, sorted so the refusal reads the same on every run.
+    pub names: Vec<String>,
+}
+
+/// Refuse any [`ENV_PREFIX`] variable whose value is not valid UTF-8, given the process
+/// environment as `std::env::vars_os` yields it. Both binaries call this before anything else reads
+/// the environment, so it covers every read at once, those written later included, rather than
+/// relying on each one to tell "unset" from "unreadable".
+pub fn refuse_non_utf8_vars(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Result<(), NonUtf8Vars> {
+    let mut names: Vec<String> = vars
+        .into_iter()
+        .filter(|(name, value)| {
+            name.to_string_lossy().starts_with(ENV_PREFIX) && value.to_str().is_none()
+        })
+        .map(|(name, _)| name.to_string_lossy().into_owned())
+        .collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    names.sort();
+    Err(NonUtf8Vars { names })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn os(bytes: &[u8]) -> std::ffi::OsString {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::OsStr::from_bytes(bytes).to_os_string()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_obolus_value_is_refused_by_name() {
+        let vars = vec![
+            (os(b"OBOLUS_DESCRIPTION"), os(b"caf\xe9")),
+            (os(b"OBOLUS_BACKENDS_FILE"), os(b"/etc/\xffbackends.json")),
+            (os(b"OBOLUS_NETWORK"), os(b"eip155:84532")),
+            (os(b"HOME"), os(b"/home/\xff")),
+        ];
+        let err = refuse_non_utf8_vars(vars).unwrap_err();
+        assert_eq!(err.names, vec!["OBOLUS_BACKENDS_FILE", "OBOLUS_DESCRIPTION"]);
+        let message = err.to_string();
+        assert!(message.starts_with("these variables are set but not valid UTF-8"), "{message}");
+        assert!(message.contains(r#""OBOLUS_BACKENDS_FILE", "OBOLUS_DESCRIPTION""#), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn readable_values_and_other_prefixes_pass() {
+        let vars = vec![
+            (os(b"OBOLUS_NETWORK"), os(b"eip155:84532")),
+            (os(b"OBOLUS_DESCRIPTION"), os("café".as_bytes())),
+            (os(b"HOME"), os(b"/home/\xff")),
+        ];
+        assert_eq!(refuse_non_utf8_vars(vars), Ok(()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn one_offender_reads_in_the_singular() {
+        let err = refuse_non_utf8_vars(vec![(os(b"OBOLUS_ADDR"), os(b"\xff"))]).unwrap_err();
+        assert!(err.to_string().starts_with(r#"this variable is set but not valid UTF-8, so it cannot be read: "OBOLUS_ADDR"."#), "{err}");
+    }
 
     fn cap_env(value: Option<&str>) -> impl Fn(&str) -> Option<String> + '_ {
         move |key| (key == MAX_OUTPUT_TOKENS_VAR).then(|| value.map(str::to_string)).flatten()

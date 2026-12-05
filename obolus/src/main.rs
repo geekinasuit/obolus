@@ -30,7 +30,8 @@ use obolus::arming::{
     check_arming, legible, parse_arming, undiagnosed, RedactedUrl, PINNED_ON, PLACEHOLDER_NETWORK,
 };
 use obolus::config::{
-    parse_accepts, parse_extra, require_backend_costs, require_backend_rates, select_max_output_tokens,
+    parse_accepts, parse_extra, refuse_non_utf8_vars, require_backend_costs, require_backend_rates,
+    select_max_output_tokens,
     select_model_rates, select_pricing,
     select_promo, select_telemetry, superseded_single_chain_vars, validated_option, EntryDefect, EntryField,
     PricingChoice, SharedOffer, TelemetryChoice, EXTRA_VAR,
@@ -135,6 +136,9 @@ fn single_chain_defect(defect: EntryDefect) -> anyhow::Error {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Before anything reads the environment: a value that is set but not valid UTF-8 refuses here,
+    // by name, rather than reading as unset at whichever `std::env::var` meets it first (#128).
+    refuse_non_utf8_vars(std::env::vars_os())?;
     let addr: SocketAddr = env_or("OBOLUS_ADDR", DEFAULT_ADDR).parse()?;
 
     // A payment gateway must never GUESS where money settles. There is deliberately no default:
@@ -428,6 +432,8 @@ async fn main() -> anyhow::Result<()> {
     // Read as an `OsString`, because `std::env::var` reports a non-UTF-8 value as an *error*, and
     // an error read carelessly looks like "unset" — the one value shape that would arm nothing and
     // refuse nothing. A value that is set is either a set of ids or a refusal; never silence.
+    // `refuse_non_utf8_vars` at the top of `main` refuses such a value first, so the error arm
+    // below is a backstop that only a reordering of `main` would reach; no test exercises it.
     let raw_arming = match std::env::var_os("OBOLUS_ALLOW_MAINNET") {
         None => None,
         Some(value) => Some(value.into_string().map_err(|value| {

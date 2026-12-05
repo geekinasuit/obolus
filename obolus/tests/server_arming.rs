@@ -535,6 +535,23 @@ fn a_non_utf8_arming_value_refuses() {
     run.must_not_say(ALL_CLEAR_CLAIM);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_non_utf8_value_refuses_by_name_rather_than_reading_as_unset() {
+    use std::os::unix::ffi::OsStrExt;
+    // Read as unset, a non-UTF-8 backends file would boot the default upstream instead, and a
+    // non-UTF-8 description would advertise the default text — both with the variable set and
+    // nothing said (#128).
+    for name in ["OBOLUS_BACKENDS_FILE", "OBOLUS_DESCRIPTION"] {
+        let value = std::ffi::OsStr::from_bytes(b"/etc/obolus/\xffbackends.json");
+        let run = run_os(&[], &[(name, value)]);
+        run.must_say("set but not valid UTF-8");
+        run.must_say(&format!("\"{name}\""));
+        run.must_have_refused_during_startup();
+        run.must_not_say(ALL_CLEAR_CLAIM);
+    }
+}
+
 #[test]
 fn an_unarmed_mainnet_network_refuses_to_start() {
     let run = run(&[("OBOLUS_NETWORK", MAINNET), ("OBOLUS_EXTRA", EVM_EXTRA)]);
