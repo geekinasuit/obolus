@@ -15,9 +15,10 @@ use serde::de::IgnoredAny;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use crate::arming::{escape_controls, legible};
+use crate::arming::legible;
 use crate::backends::{parse_rates_json, Backends, ModelRates, RateDefect};
 use crate::gateway::DEFAULT_MAX_OUTPUT_TOKENS;
+use crate::operator_text::EscapedProse;
 use crate::x402::{
     validate_atomic_amount, PaymentRequirements, ResourceInfo, UnsupportedTransfer, SCHEME_EXACT,
 };
@@ -77,7 +78,7 @@ pub enum ConfigError {
          {{\"network\",\"asset\",\"payTo\",\"amount\"}} objects, each with an optional \"extra\" \
          object: {0}"
     )]
-    Malformed(String),
+    Malformed(EscapedProse),
 
     /// An entry names its price `maxAmountRequired`, x402 v1's key. Refused rather than read, so
     /// that a configuration written for the old wire is corrected once, at startup, where the
@@ -216,7 +217,7 @@ pub enum EntryDefect {
     /// `extra` names a transfer method or payment flow — core spec §6.1's reserved keys — that this
     /// gateway does not run. See [`PaymentRequirements::unsupported_transfer`] for the policy.
     #[error("extra.{key} = {value} is not supported here: {supported}")]
-    UnsupportedTransfer { key: &'static str, value: String, supported: String },
+    UnsupportedTransfer { key: &'static str, value: EscapedProse, supported: String },
 }
 
 /// The CAIP-2 namespace of EVM chains. Every option this gateway builds is `exact`, and on these
@@ -277,7 +278,7 @@ pub fn validated_option(
     if let Some(UnsupportedTransfer { key, value, supported }) = option.unsupported_transfer() {
         // `value` is the configured JSON, whose own escaping leaves U+2028 and the bidi characters
         // raw, and this defect is printed at startup.
-        let value = escape_controls(&value);
+        let value = EscapedProse::new(value);
         return Err(EntryDefect::UnsupportedTransfer { key, value, supported });
     }
     Ok(option)
@@ -290,10 +291,10 @@ pub fn parse_accepts(
     raw: &str,
     shared: &SharedOffer,
 ) -> Result<Vec<PaymentRequirements>, ConfigError> {
-    // serde quotes an unknown field's name verbatim, so its message goes through `escape_controls`
-    // before anything can print it (#16).
+    // serde quotes an unknown field's name verbatim; `EscapedProse` escapes its message before
+    // anything can print it (#16).
     let entries: Vec<AcceptEntry> = serde_json::from_str(raw)
-        .map_err(|e| ConfigError::Malformed(escape_controls(&e.to_string())))?;
+        .map_err(|e| ConfigError::Malformed(EscapedProse::new(e.to_string())))?;
     if entries.is_empty() {
         return Err(ConfigError::Empty);
     }
@@ -339,7 +340,7 @@ pub enum ExtraError {
         "OBOLUS_EXTRA must be a JSON object, advertised as the option's extra (for USDC on Base \
          Sepolia: {{\"name\":\"USDC\",\"version\":\"2\"}}): {0}"
     )]
-    NotAnObject(String),
+    NotAnObject(EscapedProse),
 }
 
 /// Parse [`EXTRA_VAR`], given its raw value if set. Unset is `None`; set is either an object or a
@@ -356,7 +357,7 @@ pub fn parse_extra(raw: Option<&str>) -> Result<Option<Map<String, Value>>, Extr
         .map(Some)
         // No serde message for a free-form map quotes operator text raw today (a mistyped string is
         // rendered with `{:?}`); escaped anyway, so every configuration parse error is held to one rule.
-        .map_err(|e| ExtraError::NotAnObject(escape_controls(&e.to_string())))
+        .map_err(|e| ExtraError::NotAnObject(EscapedProse::new(e.to_string())))
 }
 
 /// Which of the [`SINGLE_CHAIN_VARS`] are present, given a presence probe. Taking the probe as an

@@ -44,7 +44,8 @@ use std::time::Duration;
 use axum::http::HeaderValue;
 use serde::Deserialize;
 
-use crate::arming::{escape_controls, legible, RedactedUrl};
+use crate::arming::{legible, RedactedUrl};
+use crate::operator_text::EscapedProse;
 use crate::upstream::{OllamaUpstream, Upstream};
 
 /// The wire protocol a backend speaks. A closed set on purpose: an operator's `kind` string is
@@ -189,7 +190,7 @@ impl<'de, V: Deserialize<'de>> Deserialize<'de> for Loose<V> {
 pub enum RateDefect {
     /// The env-var text is not JSON at all. Carries serde's message, control characters escaped.
     #[error("not valid JSON: {0}")]
-    NotJson(String),
+    NotJson(EscapedProse),
 
     #[error(
         "rates must be a JSON object mapping each model to {{\"input\",\"output\"}} rates, \
@@ -267,7 +268,7 @@ pub enum RateDefect {
 /// model.
 pub fn parse_rates_json(raw: &str, served: &[String]) -> Result<ModelRates, RateDefect> {
     let loose: Loose<Loose<serde_json::Value>> = serde_json::from_str(raw)
-        .map_err(|e| RateDefect::NotJson(escape_controls(&e.to_string())))?;
+        .map_err(|e| RateDefect::NotJson(EscapedProse::new(e.to_string())))?;
     parse_rates(loose, served)
 }
 
@@ -374,7 +375,7 @@ pub enum BackendError {
          {{\"id\",\"kind\",\"baseUrl\", optional \"keyFile\"/\"models\"/\"precedence\"/\"cost\"/\"rates\"}} \
          objects: {0}"
     )]
-    Malformed(String),
+    Malformed(EscapedProse),
 
     /// A syntactically valid but empty array. A gateway with no backend has nothing to serve.
     #[error(
@@ -756,10 +757,10 @@ pub fn load_backends<R>(
 where
     R: Fn(&str) -> std::io::Result<Vec<u8>>,
 {
-    // serde quotes an unknown field's or `kind`'s name verbatim, so its message goes through
-    // `escape_controls` before anything can print it (#16).
+    // serde quotes an unknown field's or `kind`'s name verbatim; `EscapedProse` escapes its message
+    // before anything can print it (#16).
     let entries: Vec<BackendEntry> = serde_json::from_str(raw)
-        .map_err(|e| BackendError::Malformed(escape_controls(&e.to_string())))?;
+        .map_err(|e| BackendError::Malformed(EscapedProse::new(e.to_string())))?;
 
     if entries.is_empty() {
         return Err(BackendError::Empty);
