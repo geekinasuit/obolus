@@ -20,7 +20,8 @@ use crate::backends::{parse_rates_json, Backends, ModelRates, RateDefect};
 use crate::gateway::DEFAULT_MAX_OUTPUT_TOKENS;
 use crate::operator_text::EscapedProse;
 use crate::x402::{
-    validate_atomic_amount, PaymentRequirements, ResourceInfo, UnsupportedTransfer, SCHEME_EXACT,
+    parse_atomic_amount, validate_atomic_amount, PaymentRequirements, ResourceInfo,
+    UnsupportedTransfer, SCHEME_EXACT,
 };
 
 /// One per-chain entry in `OBOLUS_ACCEPTS`: network / asset / pay-to / price, and optionally the
@@ -624,15 +625,15 @@ pub fn select_pricing<F: Fn(&str) -> Option<String>>(
                 // per entry instead (and OBOLUS_UPSTREAM_COST is refused alongside the file, in
                 // `main`), so its absence is not a refusal — a backend that ends up with no cost is
                 // caught by `require_backend_costs`, which names it. When present it is validated the
-                // way the single-backend amount is: a direct `u128` parse, the value kept because
+                // way the single-backend amount is, by `parse_atomic_amount`, the value kept because
                 // the cost is computed with, not advertised verbatim. Zero is a valid atomic amount
                 // yet refused; see `ZeroCost`.
                 let upstream_cost = match get(UPSTREAM_COST_VAR) {
                     None => None,
-                    Some(raw) => match raw.parse::<u128>() {
-                        Ok(0) => return Err(PricingConfigError::ZeroCost),
-                        Ok(cost) => Some(cost),
-                        Err(_) => return Err(PricingConfigError::BadCost { value: raw }),
+                    Some(raw) => match parse_atomic_amount(&raw) {
+                        Some(0) => return Err(PricingConfigError::ZeroCost),
+                        Some(cost) => Some(cost),
+                        None => return Err(PricingConfigError::BadCost { value: raw }),
                     },
                 };
                 let margin_bps = match get(MARGIN_BPS_VAR) {
@@ -1548,7 +1549,7 @@ mod tests {
     fn a_bad_cost_is_rejected() {
         // The same shape validate_atomic_amount rejects for an advertised amount: floats, signs,
         // separators, and non-numbers are none of them a cost.
-        for bad in ["1.5", "-5", "1_000", "1e3", "lots"] {
+        for bad in ["1.5", "-5", "+5", "1_000", "1e3", "lots"] {
             let err = select_pricing(env(&[
                 ("OBOLUS_PRICING", "cost-plus"),
                 ("OBOLUS_UPSTREAM_COST", bad),

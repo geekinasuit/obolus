@@ -73,13 +73,13 @@ pub struct StaticPrice;
 
 impl PriceDeterminer for StaticPrice {
     fn quote(&self, ctx: PriceContext<'_>) -> u128 {
-        // On the configuration path the amount is validated as a `u128` before it is armed
+        // On the configuration path the amount is validated before it is armed
         // (`validate_atomic_amount`), so that parse cannot fail for a requirement that arrived
         // through config. This guard covers every *other* constructor — a test, or a future caller
         // building `PaymentRequirements` directly — and fails *closed*: an unparseable amount
         // quotes the maximum, which no client can pay, rather than zero, which would give the work
         // away.
-        ctx.requirement.amount.parse().unwrap_or(u128::MAX)
+        crate::x402::parse_atomic_amount(&ctx.requirement.amount).unwrap_or(u128::MAX)
     }
 }
 
@@ -358,8 +358,9 @@ mod tests {
         // constructor the fail-closed guard exists for. It must quote the unpayable maximum, never
         // zero: a bug must not serve for free.
         let backend = backend();
-        let bad = requirement("not-a-number");
-        assert_eq!(StaticPrice.quote(ctx(&backend, &bad)), u128::MAX);
+        for bad in ["not-a-number", "+1000"] {
+            assert_eq!(StaticPrice.quote(ctx(&backend, &requirement(bad))), u128::MAX, "{bad:?}");
+        }
     }
 
     #[test]

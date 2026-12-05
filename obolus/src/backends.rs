@@ -47,6 +47,7 @@ use serde::Deserialize;
 use crate::arming::{legible, RedactedUrl};
 use crate::operator_text::EscapedProse;
 use crate::upstream::{OllamaUpstream, Upstream};
+use crate::x402::parse_atomic_amount;
 
 /// The wire protocol a backend speaks. A closed set on purpose: an operator's `kind` string is
 /// matched against exactly these, and an unknown one fails to parse rather than defaulting.
@@ -357,10 +358,9 @@ fn parse_rate_value(
             return Err(RateDefect::NotAString { model: model.to_string(), field, found });
         }
     };
-    let digits_only = !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
-    match text.parse::<u128>() {
-        Ok(rate) if digits_only => Ok(rate),
-        _ => Err(RateDefect::BadValue { model: model.to_string(), field, value: text }),
+    match parse_atomic_amount(&text) {
+        Some(rate) => Ok(rate),
+        None => Err(RateDefect::BadValue { model: model.to_string(), field, value: text }),
     }
 }
 
@@ -841,15 +841,15 @@ where
     if models.iter().any(|m| m.trim().is_empty()) {
         return Err(BackendError::EmptyModelAlias { id });
     }
-    // A direct `u128` parse, the same shape `validate_atomic_amount` applies to an advertised
-    // amount — but the cost is computed *with* rather than advertised verbatim, so we keep the
-    // value, not the wire string. Zero is a valid atomic amount yet refused here; see `ZeroCost`.
+    // The rule `validate_atomic_amount` applies to an advertised amount — but the cost is computed
+    // *with* rather than advertised verbatim, so we keep the value, not the wire string. Zero is a
+    // valid atomic amount yet refused here; see `ZeroCost`.
     let cost: Option<u128> = match cost {
         None => None,
-        Some(raw) => match raw.parse::<u128>() {
-            Ok(0) => return Err(BackendError::ZeroCost { id }),
-            Ok(cost) => Some(cost),
-            Err(_) => return Err(BackendError::BadCost { id, value: raw }),
+        Some(raw) => match parse_atomic_amount(&raw) {
+            Some(0) => return Err(BackendError::ZeroCost { id }),
+            Some(cost) => Some(cost),
+            None => return Err(BackendError::BadCost { id, value: raw }),
         },
     };
     // After `models` is checked, because the typo guard compares against it.
@@ -1283,10 +1283,16 @@ mod tests {
 
     #[test]
     fn a_non_integer_cost_is_rejected() {
-        // A decimal is not an atomic amount — the same shape validate_atomic_amount rejects.
-        let raw = r#"[{"id":"x","kind":"ollama","baseUrl":"http://h","cost":"1.5"}]"#;
-        let err = load_backends(raw, T, no_key).unwrap_err();
-        assert!(matches!(&err, BackendError::BadCost { id, .. } if id == "x"), "got {err:?}");
+        // Not an atomic amount — the same shapes validate_atomic_amount rejects. `+5` is the one
+        // `u128::from_str` alone would accept.
+        for bad in ["1.5", "+5", "-5", " 5", ""] {
+            let raw = format!(r#"[{{"id":"x","kind":"ollama","baseUrl":"http://h","cost":"{bad}"}}]"#);
+            let err = load_backends(&raw, T, no_key).unwrap_err();
+            assert!(
+                matches!(&err, BackendError::BadCost { id, value } if id == "x" && value == bad),
+                "got {err:?} for {bad:?}"
+            );
+        }
     }
 
     #[test]

@@ -102,17 +102,29 @@ fn decode<T: for<'de> Deserialize<'de>>(header: &'static str, raw: &str) -> Resu
 /// [`PaymentRequirements`]), which means a value that is *not* a plain integer — `1.5`, `1,000`,
 /// `1e3`, `-5`, or empty — is not a smaller or larger price, it is one no conforming client can
 /// pay. Left unchecked at startup, that mistake surfaces only at A3 as "every payment is
-/// refused", far from its cause. We validate by parsing as [`u128`] (wide enough for any token's
-/// atomic units) but keep the original string, because the wire form is authoritative and
-/// reformatting it could itself change it.
+/// refused", far from its cause. We validate with [`parse_atomic_amount`] but keep the original
+/// string, because the wire form is authoritative and reformatting it could itself change it.
 pub fn validate_atomic_amount(raw: &str) -> Result<String, String> {
-    match raw.parse::<u128>() {
-        Ok(_) => Ok(raw.to_string()),
-        Err(_) => Err(format!(
+    match parse_atomic_amount(raw) {
+        Some(_) => Ok(raw.to_string()),
+        None => Err(format!(
             "{raw:?} is not a non-negative integer amount in atomic units \
              (no decimals, sign, separators, or exponent)"
         )),
     }
+}
+
+/// Read an amount in atomic units: one or more ASCII digits and nothing else, small enough for a
+/// [`u128`] (wide enough for any token's atomic units). The one rule every atomic-amount reader
+/// shares, so none of them can drift from it.
+///
+/// Not `u128::from_str` alone, which also takes a leading `+` — a sign every reader's refusal says
+/// it refuses (#127).
+pub fn parse_atomic_amount(raw: &str) -> Option<u128> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse().ok()
 }
 
 /// The transport rules every header shares — whitespace, the base64 alphabets, and the
@@ -224,7 +236,7 @@ mod tests {
     fn amounts_that_no_client_could_pay_are_rejected_at_the_source() {
         // Each of these starts a server today and fails only at A3 as "nobody can pay". The
         // point of the check is to move that failure to startup, where the cause is legible.
-        for bad in ["", "1.5", "1,000", "1e3", "-5", "0x10", " 10", "10 ", "1_000"] {
+        for bad in ["", "1.5", "1,000", "1e3", "-5", "+5", "0x10", " 10", "10 ", "1_000", "五"] {
             assert!(validate_atomic_amount(bad).is_err(), "{bad:?} should be rejected");
         }
     }

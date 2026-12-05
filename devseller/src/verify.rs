@@ -39,7 +39,7 @@
 //! the dead end this crate exists to help someone out of.
 
 use eip3009::{decode_hex_array, Authorization, Eip712Domain};
-use obolus::x402::{PaymentPayload, PaymentRequirements};
+use obolus::x402::{parse_atomic_amount, PaymentPayload, PaymentRequirements};
 use serde_json::Value;
 
 /// A decoded `exact`-scheme EVM payload: the authorization and the signature over it.
@@ -320,7 +320,7 @@ pub fn check_terms(
 
     // `!=`, not `<`: see `VerifyError::AmountMismatch` — `exact` means exactly, and an overpayment
     // accepted here is one a real facilitator refuses.
-    let price: u128 = requirements.amount.parse().map_err(|_| VerifyError::BadUint {
+    let price = parse_atomic_amount(&requirements.amount).ok_or_else(|| VerifyError::BadUint {
         field: "amount",
         value: requirements.amount.clone(),
     })?;
@@ -400,8 +400,7 @@ fn uint_field(object: &Value, field: &'static str) -> Result<u128, VerifyError> 
         Some(Value::Number(_)) => Err(VerifyError::NumericUint { field }),
         Some(value) => {
             let raw = value.as_str().ok_or(VerifyError::Missing { field })?;
-            raw.parse::<u128>()
-                .map_err(|_| VerifyError::BadUint { field, value: raw.to_string() })
+            parse_atomic_amount(raw).ok_or_else(|| VerifyError::BadUint { field, value: raw.to_string() })
         }
     }
 }
@@ -708,6 +707,27 @@ mod decode_tests {
                 field: "validBefore",
                 value: "18446744073709551616".to_string(),
             })
+        );
+    }
+
+    /// A uint field carrying a sign is refused. `u128::from_str` alone takes a leading `+`, so
+    /// `"+5"` read as 5. That was not a forgery — the signature covers the number, not the string —
+    /// but x402 writes a uint as plain decimal digits, and this reader now holds that form as every
+    /// other atomic-amount reader does (#127).
+    #[test]
+    fn a_signed_uint_is_refused() {
+        let payload = payload_with(serde_json::json!({
+            "from": "0x00000000000000000000000000000000000000aa",
+            "to": "0x00000000000000000000000000000000000000bb",
+            "value": "+5",
+            "validAfter": "0",
+            "validBefore": "1",
+            "nonce": "0x0000000000000000000000000000000000000000000000000000000000000001",
+        }));
+
+        assert_eq!(
+            parse_exact_payload(&payload),
+            Err(VerifyError::BadUint { field: "value", value: "+5".to_string() })
         );
     }
 

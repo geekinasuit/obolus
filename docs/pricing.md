@@ -101,7 +101,8 @@ exactly that bound ([#31](https://github.com/geekinasuit/obolus/issues/31)).
 
 **`StaticPrice` — the identity default.** Quotes each requirement at its own configured amount.
 This is the behavior a gateway has with no pricing configured: the price is whatever the armed
-requirement carried. Its one fallible case — an amount that does not parse as `u128` — quotes
+requirement carried. Its one fallible case — an amount that is not plain decimal digits fitting a
+`u128` — quotes
 `u128::MAX`, which no client can pay. That is deliberate: a bug must fail closed (refuse to serve)
 rather than open (serve for free).
 
