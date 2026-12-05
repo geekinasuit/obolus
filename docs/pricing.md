@@ -310,7 +310,8 @@ margin is stated once on the rate line and each backend's cost on its own line.
   several networks carrying different assets and decimals — the denomination crossing this rate
   does not yet make. Cost varies by *backend*, but a single backend's cost is still one atomic
   amount in one asset; several assets is the deferred cross-asset work. Refused until per-chain
-  cost lands.
+  cost lands. The refusal keys on `OBOLUS_ACCEPTS`'s presence, not its length, so a one-entry array
+  is refused too and pointed at the single-chain variables, as token pricing's refusal is.
 - **Cost-plus alongside an explicit `OBOLUS_PRICE`.** Under cost-plus the amount comes from cost
   and margin, so a configured price would sit inert — the silently-ignored-config surprise. Keyed
   on whether the price was *explicitly set*, so an operator who never set it (and gets its
