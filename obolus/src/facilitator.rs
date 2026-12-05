@@ -304,8 +304,10 @@ const DEFAULT_FACILITATOR_TIMEOUT: Duration = Duration::from_secs(30);
 /// `http://` channel to one, cannot reflect bulk content into our response body.
 const MAX_REJECT_REASON_LEN: usize = 128;
 
-/// The longest facilitator-supplied transaction hash we echo into a refusal's receipt. An EVM hash
-/// is 66 characters and a Solana signature at most 88; the headroom is for chains we have not met.
+/// The longest facilitator-supplied transaction hash or payer address we echo into a receipt, and
+/// the cut for a dropped value's log line. An EVM hash is 66 characters, a Solana signature at most
+/// 88, and every allowlisted network's address shorter still; the headroom is for chains we have
+/// not met.
 const MAX_TX_HASH_LEN: usize = 128;
 
 /// The punctuation a transaction id may carry besides ASCII alphanumerics: base64 and base64url
@@ -692,17 +694,18 @@ impl Facilitator for DelegatedFacilitator {
         let blames_us = our_fault(parsed.error_reason.as_deref());
         match parsed.success {
             // `success` is the sole authority — build the receipt ourselves rather than deserialize
-            // the domain type, filling the network from the payment when the facilitator omits it.
-            // `transaction` stays a string, empty when none was named, as the receipt format
-            // requires.
+            // the domain type. Every facilitator string in it reaches an unauthenticated client, so
+            // each is bounded as the refusal's are (#95): the transaction by `broadcast_hash`
+            // (empty when none was named, as the receipt format requires), the payer and amount by
+            // their shape, and the network is the matched option's own rather than the
+            // facilitator's account of it.
             Some(true) => Ok(SettlementReceipt {
                 success: true,
                 error_reason: None,
-                transaction: parsed.transaction.unwrap_or_default(),
-                network: non_empty(parsed.network)
-                    .unwrap_or_else(|| payment.accepted().network.clone()),
-                payer: non_empty(parsed.payer),
-                amount: non_empty(parsed.amount),
+                transaction: broadcast_hash(parsed.transaction),
+                network: requirements.network.clone(),
+                payer: receipt_payer(parsed.payer),
+                amount: receipt_amount(parsed.amount),
             }),
             // Broadcast but unconfirmed: the payer may yet be charged. By now the upstream has
             // already run, so a 402 here would invite a second payment for one answer; this is a
@@ -738,8 +741,8 @@ impl Facilitator for DelegatedFacilitator {
             // client's 402 to retry. It comes back as the failure receipt rather than `Rejected`,
             // so that a revert's hash reaches the client: the receipt format keeps `transaction`
             // empty only when nothing was broadcast. The facilitator's strings that go into it are
-            // bounded — the reason by `reject_reason`, the hash by `broadcast_hash` — and its payer
-            // is left out.
+            // bounded — the reason by `reject_reason`, the hash by `broadcast_hash` — its payer is
+            // left out, and the network is the matched offer's own, as on success (#95).
             //
             // KNOWN GAP — `errorReason == "duplicate_settlement"` means this authorization already
             // settled on a prior call, so money *did* move; neither 402 nor 502 is right for it. Its
@@ -753,8 +756,7 @@ impl Facilitator for DelegatedFacilitator {
                     "settlement did not complete",
                 )),
                 transaction: broadcast_hash(parsed.transaction),
-                network: non_empty(parsed.network)
-                    .unwrap_or_else(|| payment.accepted().network.clone()),
+                network: requirements.network.clone(),
                 payer: None,
                 amount: None,
             }),
@@ -786,28 +788,60 @@ fn reject_reason(reason: Option<&str>, fallback: &str) -> String {
     }
 }
 
-/// The transaction a refused settlement names, as echoed to the unauthenticated caller in the
-/// receipt. The facilitator's string is unvalidated, so it passes only if it looks like a
-/// transaction id, within [`MAX_TX_HASH_LEN`]: ASCII alphanumerics (`0x…` hex, base58, Algorand's
-/// base32) and [`TX_ID_PUNCTUATION`] (base64 hashes, Hedera's `0.0.1235@1700000000.000000000`).
-/// Anything else becomes the receipt's "none" and is logged instead, cut to that length and quoted
-/// with `{:?}`, so a value the receipt drops is still on record. A hash that passes is not logged
-/// here: recording refused settlements is #75.
+/// The transaction a settlement names, as echoed to the unauthenticated caller in the receipt. The
+/// facilitator's string is unvalidated, so it passes only if it looks like a transaction id, within
+/// [`MAX_TX_HASH_LEN`]: ASCII alphanumerics (`0x…` hex, base58, Algorand's base32) and
+/// [`TX_ID_PUNCTUATION`] (base64 hashes, Hedera's `0.0.1235@1700000000.000000000`). Anything else
+/// becomes the receipt's "none" and is logged instead by [`receipt_field`]. A hash that passes is not
+/// logged here: recording refused settlements is #75.
 fn broadcast_hash(transaction: Option<String>) -> String {
-    let Some(hash) = non_empty(transaction) else {
-        return String::new();
-    };
-    if hash.len() <= MAX_TX_HASH_LEN
-        && hash.bytes().all(|b| b.is_ascii_alphanumeric() || TX_ID_PUNCTUATION.contains(&b))
-    {
-        return hash;
+    receipt_field("transaction", transaction, |hash| shaped(hash, TX_ID_PUNCTUATION))
+        .unwrap_or_default()
+}
+
+/// The punctuation a payer address may carry besides ASCII alphanumerics: a transaction id's, plus
+/// `:` for TON's raw `workchain:hex` form (`0:…`, `-1:…`), which the x402 reference TVM facilitator
+/// reports as the payer.
+const PAYER_PUNCTUATION: &[u8] = b".@-_+/=:";
+
+/// The payer a successful settlement names, as echoed to the unauthenticated caller in the
+/// receipt: an address, so ASCII alphanumerics and [`PAYER_PUNCTUATION`] (Hedera's `0.0.1234`,
+/// TON's `0:…`), within [`MAX_TX_HASH_LEN`]. Anything else is left out and logged (#95).
+fn receipt_payer(payer: Option<String>) -> Option<String> {
+    receipt_field("payer", payer, |p| shaped(p, PAYER_PUNCTUATION))
+}
+
+/// Within [`MAX_TX_HASH_LEN`] bytes, and only ASCII alphanumerics and `punctuation`.
+fn shaped(value: &str, punctuation: &[u8]) -> bool {
+    value.len() <= MAX_TX_HASH_LEN
+        && value.bytes().all(|b| b.is_ascii_alphanumeric() || punctuation.contains(&b))
+}
+
+/// The longest amount a receipt echoes: a uint256 has at most 78 decimal digits.
+const MAX_AMOUNT_DIGITS: usize = 78;
+
+/// The amount a successful settlement names, as echoed to the unauthenticated caller in the
+/// receipt: an atomic amount, so plain decimal digits within [`MAX_AMOUNT_DIGITS`]. Anything else is
+/// left out and logged (#95).
+fn receipt_amount(amount: Option<String>) -> Option<String> {
+    receipt_field("amount", amount, |a| {
+        a.len() <= MAX_AMOUNT_DIGITS && a.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+/// A facilitator string for a receipt field: absent when empty, kept when `plausible`, otherwise
+/// left out of the receipt and logged — cut to [`MAX_TX_HASH_LEN`] characters and quoted with
+/// `{:?}`, so a value the receipt drops is still on record without being interpreted.
+fn receipt_field(name: &str, value: Option<String>, plausible: impl Fn(&str) -> bool) -> Option<String> {
+    let value = non_empty(value)?;
+    if plausible(&value) {
+        return Some(value);
     }
     eprintln!(
-        "obolus: facilitator /settle named a transaction that is not a plausible hash; left out of \
-         the receipt: {:?}",
-        logged_hash(Some(hash)).unwrap_or_default()
+        "obolus: facilitator /settle's {name} is not plausible; left out of the receipt: {:?}",
+        value.chars().take(MAX_TX_HASH_LEN).collect::<String>()
     );
-    String::new()
+    None
 }
 
 /// The transaction a settlement that ends in a 502 names, for its log line only: no receipt
@@ -1293,7 +1327,8 @@ mod delegated_tests {
                 error_reason: None,
                 transaction: "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef"
                     .to_string(),
-                network: "eip155:84532".to_string(),
+                // The offer's network, not the body's "eip155:84532" (#95).
+                network: FIXTURE_NETWORK.to_string(),
                 payer: Some("0x857b06519E91e3A54538791bDbb0E22373e36b66".to_string()),
                 amount: None,
             }
@@ -1302,7 +1337,7 @@ mod delegated_tests {
     }
 
     #[tokio::test]
-    async fn settle_normalizes_empty_payer_and_fills_missing_network_from_the_payment() {
+    async fn settle_normalizes_empty_payer_and_takes_the_network_from_the_offer() {
         let body = r#"{"success":true,"transaction":"0xabc","payer":"","network":"","amount":"1000"}"#;
         let (base, _c) = serve(unused(), Canned::ok(body)).await;
         let receipt = DelegatedFacilitator::new(base)
@@ -1311,9 +1346,58 @@ mod delegated_tests {
             .await
             .unwrap();
         assert_eq!(receipt.payer, None, "an empty payer is absent, not \"\"");
-        assert_eq!(receipt.network, FIXTURE_NETWORK, "empty network falls back to the payment's");
+        assert_eq!(receipt.network, FIXTURE_NETWORK, "the network is the matched offer's");
         assert_eq!(receipt.transaction, "0xabc");
         assert_eq!(receipt.amount.as_deref(), Some("1000"), "a settled amount is carried through");
+    }
+
+    #[tokio::test]
+    async fn a_success_receipt_carries_no_unbounded_facilitator_string() {
+        // A hostile facilitator, or anyone on a plain-http channel to one, controls this body, and
+        // the receipt built from it goes to a client that has not authenticated (#95). Each field
+        // that fails its shape is left out; the network is never the body's.
+        let bulk = "A".repeat(10_000);
+        let body = json!({
+            "success": true,
+            "transaction": format!("0xabc\n{bulk}"),
+            "network": format!("eip155:84532\u{202e}{bulk}"),
+            "payer": format!("0x857b\u{1b}[2J"),
+            "amount": "1,000",
+        })
+        .to_string();
+        let receipt = settle_against(&body).await.unwrap();
+        assert_eq!(
+            receipt,
+            SettlementReceipt {
+                success: true,
+                error_reason: None,
+                transaction: String::new(),
+                network: FIXTURE_NETWORK.to_string(),
+                payer: None,
+                amount: None,
+            }
+        );
+
+        // Each bound on its own: a long-but-clean value is dropped too, not only one with controls.
+        let long = json!({ "success": true, "payer": format!("0x{}", "a".repeat(200)), "amount": "1".repeat(79) })
+            .to_string();
+        let receipt = settle_against(&long).await.unwrap();
+        assert_eq!((receipt.payer, receipt.amount), (None, None));
+
+        // And the payer shapes the allowlisted networks' facilitators report still pass: EVM hex,
+        // Solana base58, Hedera's dotted id, and TON's raw `workchain:hex` (both workchains).
+        for payer in [
+            "0x857b06519E91e3A54538791bDbb0E22373e36b66",
+            "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM",
+            "0.0.1234",
+            "0:83dfd552e63729b472fcbcc8c45ebcc6691702558b68ec7527e1ba403a0f31a8",
+            "-1:83dfd552e63729b472fcbcc8c45ebcc6691702558b68ec7527e1ba403a0f31a8",
+        ] {
+            let fine = json!({ "success": true, "payer": payer, "amount": "1".repeat(78) }).to_string();
+            let receipt = settle_against(&fine).await.unwrap();
+            assert_eq!(receipt.payer.as_deref(), Some(payer));
+            assert_eq!(receipt.amount, Some("1".repeat(78)));
+        }
     }
 
     #[tokio::test]
@@ -1345,13 +1429,14 @@ mod delegated_tests {
         assert!(detail.contains("settlement_pending"), "{detail}");
     }
 
-    /// The failure receipt a definite settle refusal comes back as, on the fixtures' network.
+    /// The failure receipt a definite settle refusal comes back as. Its network is the matched
+    /// offer's own, whatever network the facilitator's body names (#95).
     fn refusal(reason: &str, transaction: &str) -> SettlementReceipt {
         SettlementReceipt {
             success: false,
             error_reason: Some(reason.to_string()),
             transaction: transaction.to_string(),
-            network: "eip155:84532".to_string(),
+            network: FIXTURE_NETWORK.to_string(),
             payer: None,
             amount: None,
         }
