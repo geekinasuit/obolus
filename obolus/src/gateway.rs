@@ -82,7 +82,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 
-use crate::access::{bearer_token, TokenPath};
+use crate::access::{bearer_token, not_honoured_line, TokenPath};
 use crate::backends::{Backend, Backends, Kind, RouteError};
 use crate::facilitator::{Facilitator, FacilitatorError};
 use crate::operator_text::EscapedProse;
@@ -938,7 +938,7 @@ async fn serve<F: Facilitator>(
             // all, and every one of them continues to the paying path. The response then says
             // nothing about the token: naming why it failed would hand an attacker a probing
             // oracle against a gateway whose other path is anonymous by design.
-            Err(err) => eprintln!("obolus: bearer token not honoured: {err}"),
+            Err(err) => eprintln!("{}", not_honoured_line(&err)),
         }
     }
     // Price this request now — on the paying path only. The token path returned above without ever

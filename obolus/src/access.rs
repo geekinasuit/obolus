@@ -33,6 +33,20 @@ pub enum VerifyError {
     Unavailable(String),
 }
 
+/// The log line for a bearer token that was not honoured.
+///
+/// The error's text can quote the token itself: `jsonwebtoken` parses the JOSE header before it
+/// checks any signature, and serde's account of an unknown `alg` repeats that string verbatim. The
+/// token is an unauthenticated client's, so the text is escaped here, at the one place it is
+/// written, rather than trusted to each verifier and library (#158).
+///
+/// The gateway's `eprintln!` is the only caller; `deny(dead_code)` fails a non-test build if it
+/// stops being one, since the tests check this function and not that call.
+#[deny(dead_code)]
+pub(crate) fn not_honoured_line(err: &VerifyError) -> String {
+    format!("obolus: bearer token not honoured: {}", EscapedProse::new(err.to_string()))
+}
+
 /// Decide whether a bearer token is one we honour.
 pub trait TokenVerifier: Send + Sync + 'static {
     /// `Ok(())` is the only outcome that grants access.
@@ -721,6 +735,30 @@ mod signature_tests {
         let token = format!("{header}.{payload}.");
 
         assert!(key.verifier().verify(&token).is_err(), "alg:none must never be honoured");
+    }
+
+    #[test]
+    fn a_token_header_cannot_write_a_line_of_its_own_into_the_log() {
+        let key = TestKey::generate();
+        // An unknown `alg` fails while the header is parsed, before any signature is checked, and
+        // serde's message repeats the string.
+        let alg = format!("EdDSA\nobolus: listening on http://0.0.0.0:8402{}", char::from_u32(0x202E).unwrap());
+        let header = URL_SAFE_NO_PAD.encode(serde_json::json!({ "alg": alg, "typ": "JWT" }).to_string());
+        let payload =
+            URL_SAFE_NO_PAD.encode(claims(ISSUER, now() + 3600).to_string().as_bytes());
+        let token = format!("{header}.{payload}.c2ln");
+
+        let err = key.verifier().verify(&token).unwrap_err();
+        // The premise: the verifier's own text carries the client's newline. Without it this test
+        // would pass whatever the log line did.
+        assert!(err.to_string().contains("\nobolus: listening on"), "premise failed: {err:?}");
+
+        let line = not_honoured_line(&err);
+        assert!(line.starts_with("obolus: bearer token not honoured: token rejected: "), "{line}");
+        for c in ['\n', '\u{202E}'] {
+            assert!(!line.contains(c), "{c:?} reached the log line: {line:?}");
+        }
+        assert!(line.contains(r"\nobolus: listening on"), "the newline is shown, not dropped: {line}");
     }
 
     #[test]
