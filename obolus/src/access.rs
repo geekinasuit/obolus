@@ -13,7 +13,8 @@ use axum::http::HeaderMap;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use std::sync::Arc;
 
-use crate::arming::{escape_controls, legible};
+use crate::arming::legible;
+use crate::operator_text::EscapedProse;
 
 /// Why a token did not grant access.
 ///
@@ -138,9 +139,18 @@ pub struct PublicKeyTokenVerifier {
 }
 
 /// Why a verifier could not be built from configuration. Startup only.
+///
+/// Its messages quote operator text — a `kid`, serde's account of a malformed array — and are
+/// printed at startup, so each is held as [`EscapedProse`] (#16).
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
-pub struct KeyError(String);
+pub struct KeyError(EscapedProse);
+
+impl KeyError {
+    fn new(message: impl AsRef<str>) -> Self {
+        Self(EscapedProse::new(message))
+    }
+}
 
 /// One entry in `OBOLUS_TOKEN_KEYS`: the file holding a public key, and the `kid` that tokens
 /// signed with it carry — when the issuer names one at all.
@@ -170,25 +180,23 @@ pub const SINGLE_KEY_VAR: &str = "OBOLUS_TOKEN_PUBKEY_FILE";
 /// usable key — is [`PublicKeyTokenVerifier::with_keys`]'s job, so those rules have one home rather
 /// than being half-checked in two.
 pub fn parse_token_keys(raw: &str) -> Result<Vec<TokenKeyEntry>, KeyError> {
-    // serde's message quotes operator text verbatim, such as an unknown field's name, so it goes
-    // through `escape_controls` (#16).
+    // serde's message quotes operator text verbatim, such as an unknown field's name; `KeyError`
+    // escapes it (#16).
     let entries: Vec<TokenKeyEntry> = serde_json::from_str(raw).map_err(|err| {
-        KeyError(format!(
+        KeyError::new(format!(
             "OBOLUS_TOKEN_KEYS must be a JSON array of {{\"kid\",\"file\"}} objects (\"kid\" \
-             optional): {}",
-            escape_controls(&err.to_string())
+             optional): {err}"
         ))
     })?;
     if entries.is_empty() {
-        return Err(KeyError(
+        return Err(KeyError::new(
             "OBOLUS_TOKEN_KEYS is an empty array: it asks for a token path and names no key to \
-             build one from. Unset it to run with the 402 path alone."
-                .to_string(),
+             build one from. Unset it to run with the 402 path alone.",
         ));
     }
     for (index, entry) in entries.iter().enumerate() {
         if entry.file.is_empty() {
-            return Err(KeyError(format!(
+            return Err(KeyError::new(format!(
                 "OBOLUS_TOKEN_KEYS entry {index} has an empty \"file\": it names no key to read"
             )));
         }
@@ -223,10 +231,10 @@ impl PublicKeyTokenVerifier {
         audience: Option<&str>,
     ) -> Result<Self, KeyError> {
         if keys.is_empty() {
-            return Err(KeyError("no verifying keys: a token path needs at least one".to_string()));
+            return Err(KeyError::new("no verifying keys: a token path needs at least one"));
         }
         if keys.len() > MAX_KEYS {
-            return Err(KeyError(format!(
+            return Err(KeyError::new(format!(
                 "{} verifying keys, but at most {MAX_KEYS} are allowed: every key a token does not \
                  match costs a signature check, so the set is bounded",
                 keys.len(),
@@ -238,14 +246,13 @@ impl PublicKeyTokenVerifier {
         for (kid, pem) in keys {
             if let Some(kid) = kid {
                 if kid.is_empty() {
-                    return Err(KeyError(
+                    return Err(KeyError::new(
                         "a key has an empty kid: omit it rather than naming a key nothing can \
-                         match"
-                            .to_string(),
+                         match",
                     ));
                 }
                 if seen.contains(&kid.as_str()) {
-                    return Err(KeyError(format!(
+                    return Err(KeyError::new(format!(
                         "two keys share the kid {kid:?}: which one a token naming it should be \
                          checked against is then undefined"
                     )));
@@ -263,14 +270,14 @@ impl PublicKeyTokenVerifier {
             // under different line endings, and misses a re-encoding that changes the base64 itself.
             let material: Vec<u8> = pem.iter().copied().filter(|b| !b.is_ascii_whitespace()).collect();
             if armed.contains(&material) {
-                return Err(KeyError(format!(
+                return Err(KeyError::new(format!(
                     "{described} repeats key material already armed: the set would name two keys \
                      where only one can sign"
                 )));
             }
             armed.push(material);
             let key = DecodingKey::from_ed_pem(pem).map_err(|err| {
-                KeyError(format!("{described} is not a usable Ed25519 public key: {err}"))
+                KeyError::new(format!("{described} is not a usable Ed25519 public key: {err}"))
             })?;
             parsed.push(VerifyingKey { kid: kid.clone(), key });
         }

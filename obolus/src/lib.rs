@@ -28,6 +28,7 @@ pub mod backends;
 pub mod config;
 pub mod facilitator;
 pub mod gateway;
+pub mod operator_text;
 pub mod pricing;
 pub mod request;
 pub mod telemetry;
