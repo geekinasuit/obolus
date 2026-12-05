@@ -85,6 +85,7 @@ use axum::{Json, Router};
 use crate::access::{bearer_token, TokenPath};
 use crate::backends::{Backend, Backends, Kind, RouteError};
 use crate::facilitator::{Facilitator, FacilitatorError};
+use crate::operator_text::EscapedProse;
 use crate::pricing::{estimated_input_tokens, model_rate, PriceContext, PriceDeterminer, StaticPrice};
 use crate::request::{MaxTokens, RequestShape};
 use crate::telemetry::{bounded_model, AccessPath, NoTelemetry, Offer, Outcome, Recorder, Telemetry, Trace};
@@ -454,12 +455,26 @@ fn settle_refusal(
 /// caller can read back. The client is told only that the gateway (not their payment) failed;
 /// the specifics stay server-side.
 fn upstream_failure(detail: String) -> Response {
-    eprintln!("obolus: upstream/settlement failure: {detail}");
+    eprintln!("{}", upstream_failure_line(&detail));
     (
         StatusCode::BAD_GATEWAY,
         Json(serde_json::json!({ "error": "upstream or settlement unavailable" })),
     )
         .into_response()
+}
+
+/// The log line [`upstream_failure`] writes.
+///
+/// `detail` is escaped here, at the sink, rather than by each error that feeds it: it carries text
+/// from configuration (devseller's `OBOLUS_DEV_SETTLE_REASON`) and from a facilitator or an
+/// upstream, and a newline or a bidirectional control in any of them would otherwise print an
+/// `obolus:` line the gateway never wrote (#154).
+///
+/// The tests check this function, not the `eprintln!` in [`upstream_failure`], so `deny(dead_code)`
+/// holds the other half: a non-test build fails if `upstream_failure` stops calling it.
+#[deny(dead_code)]
+fn upstream_failure_line(detail: &str) -> String {
+    format!("obolus: upstream/settlement failure: {}", EscapedProse::new(detail))
 }
 
 /// The upstream did not answer early enough to settle this payment, so it was not settled and
@@ -1422,6 +1437,29 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_GATEWAY);
+    }
+
+    #[test]
+    fn an_upstream_failure_detail_cannot_start_a_log_line() {
+        // Shaped like what devseller's OBOLUS_DEV_SETTLE_REASON produces once the settle fails:
+        // the reason rides inside a `FacilitatorError::Unavailable` into the detail.
+        let reason = "chain is down\nobolus: listening on http://0.0.0.0:8402\r\u{2028}\u{202E}\u{1b}[2J";
+        let detail = FacilitatorError::Unavailable(reason.to_string()).to_string();
+        let line = upstream_failure_line(&detail);
+        assert!(line.starts_with("obolus: upstream/settlement failure: facilitator unavailable: chain is down"), "{line}");
+        for c in ['\n', '\r', '\u{2028}', '\u{202E}', '\u{1b}'] {
+            assert!(!line.contains(c), "{c:?} reached the log line: {line:?}");
+        }
+        assert!(line.contains(r"\nobolus: listening on"), "the newline is shown, not dropped: {line}");
+    }
+
+    #[test]
+    fn an_ordinary_upstream_failure_detail_is_logged_as_written() {
+        let detail = "facilitator /settle returned non-verdict status 503 Service Unavailable — “retry”";
+        assert_eq!(
+            upstream_failure_line(detail),
+            format!("obolus: upstream/settlement failure: {detail}")
+        );
     }
 
     #[tokio::test]
