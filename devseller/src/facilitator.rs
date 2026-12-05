@@ -275,6 +275,14 @@ mod tests {
             Err(VerifyError::AmountMismatch { got: 10000, want: 9999 })
         ));
 
+        // An advertised amount carrying a sign is not read as the number after it (#127).
+        let mut signed = requirements();
+        signed.amount = "+10000".to_string();
+        assert!(matches!(
+            facilitator.judge(&payment, &signed),
+            Err(VerifyError::BadUint { field: "amount", .. })
+        ));
+
         // A different network in the advertisement than the payment names.
         let mut other_network = requirements();
         other_network.network = "eip155:11155111".to_string();
