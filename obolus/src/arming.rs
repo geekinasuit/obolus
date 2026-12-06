@@ -41,10 +41,12 @@
 //!
 //! Network ids are compared verbatim — no trimming, no case folding — so that what this guard checks
 //! is byte-identical to what the gateway advertises. A case- or whitespace-variant of a testnet id
-//! is therefore *not* on the allowlist and fails closed, which is the safe direction. Normalising
-//! input belongs upstream at [`config::validated_option`](crate::config::validated_option), the
-//! single per-option seam **both** configuration forms go through, so canonicalising there cannot
-//! leave one path raw (#14).
+//! is therefore *not* on the allowlist and fails closed, which is the safe direction, and
+//! [`diagnose`] says what it is a variant of. Nothing upstream normalises it either: CAIP-2 calls a
+//! chain id case-sensitive and defines no normalisation, so there is no canonical form to rewrite an
+//! id into. The one place two spellings are compared as the same network is
+//! [`Gateway::new`](crate::gateway::Gateway::new)'s uniqueness check, which refuses the pair rather
+//! than rewriting either (#14).
 //!
 //! # Diagnosis is not admission
 //!
@@ -310,8 +312,7 @@ fn is_non_ascii(network: &str) -> bool {
 /// [`near_miss`] cannot help — a short name is not a whitespace- or case-variant of any CAIP-2 id.
 ///
 /// Structural, not a lookup table: a CAIP-2 id is `namespace:reference`, so no colon means not
-/// CAIP-2. A short-name→CAIP-2 mapping would be a second thing to keep in sync with x402, and
-/// belongs to the canonicalisation work anyway (#14).
+/// CAIP-2. A short-name→CAIP-2 mapping would be a second thing to keep in sync with x402.
 ///
 /// **Three deliberate non-firings**, each because the short-name story would be *false* for it: a
 /// malformed CAIP-2 attempt (`eip155:`, `:84532`) has a colon and the generic text is not misleading
@@ -1719,12 +1720,11 @@ mod tests {
 
     #[test]
     fn a_case_variant_of_a_testnet_id_is_not_recognised() {
-        // PINNED CURRENT BEHAVIOUR, not a wish. The comparison is byte-exact, so a case-variant
-        // CAIP-2 namespace fails closed — safe, but not friendly. When #14 lands namespace-aware
-        // canonicalization at `config::validated_option`, the canonical id reaches this guard and this
-        // assertion should be UPDATED as an intentional consequence, not read as a regression. Verify
-        // that update on **both** configuration paths; the shared per-option seam covers them by
-        // construction, which is why it goes there.
+        // The comparison is byte-exact, so a case-variant CAIP-2 namespace fails closed. That is
+        // the intended behaviour, not a placeholder: CAIP-2 calls the id case-sensitive and defines
+        // no normalisation, so an upper-case namespace is not a spelling of this testnet, and
+        // nothing upstream rewrites it into one. The refusal's diagnosis names the id it is one
+        // keystroke from.
         let variant = "EIP155:84532";
         assert!(!is_provably_testnet(variant));
         assert!(check_arming(&[req(variant)], &[]).is_err());

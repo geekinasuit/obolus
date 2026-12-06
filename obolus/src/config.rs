@@ -229,14 +229,16 @@ const EVM_NAMESPACE: &str = "eip155:";
 /// Build one advertised payment option, applying the validation **both** configuration forms owe.
 ///
 /// This is the single per-option seam: every field an operator can set arrives here, from either
-/// door, before it can become something a client pays against. So CAIP-2 canonicalisation (#14)
-/// belongs here, not in [`parse_accepts`] — landing it there would canonicalise the multi-chain path
-/// and leave the default single-chain one raw.
+/// door, before it can become something a client pays against. So a per-option check belongs here,
+/// not in [`parse_accepts`]: added there, it would cover the multi-chain path and leave the default
+/// single-chain one unchecked.
 ///
-/// Trimming is deliberately *not* done: what the guard checks must be byte-identical to what is
-/// advertised, and silently trimming here would make `" eip155:84532 "` boot while the near-miss
-/// diagnosis that exists to explain it never fires. Emptiness is judged on the trimmed value because
-/// a whitespace-only id is not a value.
+/// The network is deliberately *not* rewritten — not trimmed, not case-folded. CAIP-2 defines no
+/// normalisation, what the guard checks must be byte-identical to what is advertised, and silently
+/// trimming here would make `" eip155:84532 "` boot while the near-miss diagnosis that exists to
+/// explain it never fires. Emptiness is judged on the trimmed value because a whitespace-only id is
+/// not a value. Two entries spelling one network differently are refused later, by
+/// [`Gateway::new`](crate::gateway::Gateway::new), which sees the whole set (#14).
 pub fn validated_option(
     network: String,
     asset: String,
