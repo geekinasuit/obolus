@@ -24,7 +24,7 @@ use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use serde::{Deserialize, Serialize};
 
-use crate::arming::{legible, RedactedUrl};
+use crate::arming::RedactedUrl;
 use crate::tls::{self, HttpsConnector};
 use crate::x402::{PaymentPayload, PaymentRequirements, SettlementReceipt, X402_VERSION};
 
@@ -442,34 +442,6 @@ fn our_fault(reason: Option<&str>) -> Option<&'static str> {
     OUR_FAULT_REASONS.iter().copied().find(|&known| known == reason)
 }
 
-/// A client error and its causes, outermost first, the causes quoted through [`legible`].
-///
-/// The client's own message is only `client error (Connect)`. The reason an operator can act on —
-/// an unknown certificate issuer, a name the certificate does not cover, a refused connection — is
-/// in the causes, so without them every TLS failure reads the same. The causes come from the TLS
-/// and socket layers, and a certificate's names are the remote's to choose, so they are quoted
-/// rather than printed raw, and each is cut at [`MAX_CAUSE_LEN`] characters: a certificate for
-/// another name lists every name it presents. None of them carries the request URL.
-fn with_causes(error: &(dyn std::error::Error + 'static)) -> String {
-    let mut text = error.to_string();
-    let mut cause = error.source();
-    while let Some(next) = cause {
-        let whole = next.to_string();
-        let mut shown: String = whole.chars().take(MAX_CAUSE_LEN).collect();
-        if shown.len() < whole.len() {
-            shown.push_str("[cut]");
-        }
-        text.push_str(": ");
-        text.push_str(&legible(&shown));
-        cause = next.source();
-    }
-    text
-}
-
-/// The longest single cause [`with_causes`] logs, in characters. Long enough for any rustls or
-/// socket message about a certificate with a handful of names.
-const MAX_CAUSE_LEN: usize = 300;
-
 /// A [`Facilitator`] that delegates `verify` and `settle` to a third-party x402 facilitator over
 /// HTTP.
 ///
@@ -599,7 +571,7 @@ impl DelegatedFacilitator {
             let response = self.client.request(request).await.map_err(|e| {
                 FacilitatorError::Unavailable(format!(
                     "could not reach facilitator /{endpoint}: {}",
-                    with_causes(&e)
+                    tls::with_causes(&e)
                 ))
             })?;
             let (parts, incoming) = response.into_parts();
@@ -865,6 +837,7 @@ mod delegated_tests {
     use serde_json::{json, Value};
     use tokio::net::TcpListener;
 
+    use crate::tls::test_support::TestCa;
     use crate::x402::{decode_payment, SCHEME_EXACT};
 
     // Obviously-synthetic fixtures — never real identifiers.
@@ -1000,52 +973,9 @@ mod delegated_tests {
 
     // --- https ------------------------------------------------------------------------------------
 
-    /// A certificate authority minted for one test, and nothing else trusts it.
-    struct TestCa {
-        params: rcgen::CertificateParams,
-        key: rcgen::KeyPair,
-        der: rustls::pki_types::CertificateDer<'static>,
-    }
-
-    impl TestCa {
-        fn new() -> Self {
-            let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
-            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-            params.distinguished_name.push(rcgen::DnType::CommonName, "obolus test CA");
-            let key = rcgen::KeyPair::generate().unwrap();
-            let der = params.self_signed(&key).unwrap().der().clone();
-            Self { params, key, der }
-        }
-
-        /// A connector that trusts this CA and nothing else.
-        fn connector(&self) -> HttpsConnector {
-            let mut roots = rustls::RootCertStore::empty();
-            roots.add(self.der.clone()).unwrap();
-            tls::connector_trusting(roots)
-        }
-
-        /// A server certificate this CA signs, covering `names` (DNS names or IP literals).
-        fn server_config(&self, names: &[&str]) -> rustls::ServerConfig {
-            let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
-            let key = rcgen::KeyPair::generate().unwrap();
-            let issuer = rcgen::Issuer::from_params(&self.params, &self.key);
-            let cert = rcgen::CertificateParams::new(names).unwrap().signed_by(&key, &issuer).unwrap();
-            let key = rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into());
-            rustls::ServerConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![cert.der().clone()], key)
-            .unwrap()
-        }
-    }
-
-    /// Serve the mock facilitator over TLS on 127.0.0.1, presenting a certificate `ca` signs for
-    /// `names`. Returns the `https://<host>:<port>/facilitator` base, `host` being how the client
-    /// names the server (an IP literal, or `localhost` to go through DNS-name matching), and the
-    /// capture log; a request whose handshake fails never reaches the log.
+    /// Serve the mock facilitator over TLS (see [`tls::test_support::serve_tls`]). Returns the
+    /// `https://<host>:<port>/facilitator` base and the capture log; a request whose handshake
+    /// fails never reaches the log.
     async fn serve_tls(
         ca: &TestCa,
         names: &[&str],
@@ -1054,25 +984,8 @@ mod delegated_tests {
         settle: Canned,
     ) -> (String, Arc<Mutex<Vec<(&'static str, Value)>>>) {
         let (app, captured) = mock_app(verify, settle);
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(ca.server_config(names)));
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            loop {
-                let Ok((tcp, _)) = listener.accept().await else { return };
-                let acceptor = acceptor.clone();
-                let app = app.clone();
-                tokio::spawn(async move {
-                    // A refused handshake is the point of some tests; it ends this connection only.
-                    let Ok(stream) = acceptor.accept(tcp).await else { return };
-                    let service = hyper_util::service::TowerToHyperService::new(app);
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
-                        .await;
-                });
-            }
-        });
-        (format!("https://{host}:{}/facilitator", addr.port()), captured)
+        let origin = tls::test_support::serve_tls(ca, names, host, app).await;
+        (format!("{origin}/facilitator"), captured)
     }
 
     #[tokio::test]
