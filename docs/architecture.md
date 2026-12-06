@@ -287,17 +287,35 @@ These hold today; each is easy to break while improving something nearby.
 
 ## What is planned, and where it goes
 
-The near-term milestone is "someone can run this for money": the object-safe backend seam,
-structured multi-backend config, model-identity routing, the pricing seam, and minimal
-revenue/cost telemetry — all still stateless. The subsystem currently growing is **pricing**:
-per-backend cost-plus, per-model token pricing, and a time-bounded promotional discount over either
-have landed (each backend declares its own cost or token rates, the margin stays gateway-wide, and
-a promotion is a percentage off during a window), on the seam and registry already described; a genuinely free rate and cross-asset
-(multi-chain) cost-plus and token pricing are the remaining steps. See [`pricing.md`](pricing.md) for that design.
-Telemetry records one event per request and writes it as a JSON line on stdout; OpenTelemetry,
-Kafka, and database transports are later work — see [`telemetry.md`](telemetry.md).
+The order of the work, each milestone's demo, and which issues it closes are in
+[`roadmap.md`](roadmap.md), and this section does not restate them. What belongs here is where
+the planned work lands among the components above.
 
-Sequenced after the stateless core: an admin UX and the stateless→stateful transition,
-feature-flags / kill-switch, client-key pass-through, Anthropic-compatible routing,
-refund / failure semantics, richer telemetry transport, and horizontal-scale shared state. These
-are directions the seams are built to honor, not commitments in the current build.
+**Milestone 4** adds no component. It hardens what an operator who did not write the gateway
+meets first: operator text escaped by construction rather than at each call site, facilitator
+and client text escaped where it reaches a log line, a facilitator credential read from a key
+file instead of the URL, outbound TLS to `https://` backend origins as the facilitator client
+already has, and fixes to the configuration bugs that would confuse a new operator.
+
+Milestones 5 and 6 are tentative.
+
+**Milestone 5** works mostly inside the pricing seam and the request path: a client can list
+models and prices before paying, telemetry records what a request actually used and cost, and a
+settlement the facilitator reports as pending gets reconciled. Whether that reconciliation needs
+state the gateway does not keep today is part of its own design. Telemetry stays one JSON line
+per request on stdout through this milestone; see [`telemetry.md`](telemetry.md).
+
+**Milestone 6** is where the stateless property in [What Obolus is](#what-obolus-is) ends: an
+admin store and UX, runtime flags with per-backend kill-switches and spend caps, and telemetry
+beyond stdout.
+
+Further out and not yet ordered: client-key pass-through, the `anthropic-compat` wire format, and
+horizontal-scale shared state. So is the refund / failure question from
+[A paid request](#a-paid-request): a stream that fails after settlement leaves the client charged.
+[`pricing.md`](pricing.md) keeps it open, and settling after the body through an escrow hold
+([#118](https://github.com/geekinasuit/obolus/issues/118)) is one candidate. It waits on facilitator
+support, and on whether it needs the gateway to hold a key, which the gateway does not. Two pricing steps are not scheduled either: a genuinely free rate, whose design is still
+a choice between two shapes and which waits until a zero-amount settle is confirmed against a
+real facilitator, and pricing across assets with different decimals, which has no design yet.
+[`pricing.md`](pricing.md) records what is open about each. These are directions the seams are
+built to honor, not commitments in the current build.
