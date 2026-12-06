@@ -457,10 +457,13 @@ A `stream: false` request takes the same path and also settles at the head, but 
 head until generation has finished, so there it is much closer to the spec's ordering: a generation
 that fails before Ollama sends its head reaches the gateway as an error status or a lost connection,
 and is not charged. That is Ollama's behaviour, not a guarantee the gateway makes; another upstream
-may send its head early. This is a known deviation, tracked in
-[#101](https://github.com/geekinasuit/obolus/issues/101), where the alternatives are being
-evaluated. The x402 explainer ([`docs/x402-ecosystem.html`](docs/x402-ecosystem.html)) covers it
-under "Why the ordering is the interesting part", and the test
+may send its head early. This is a known deviation, chosen in
+[#101](https://github.com/geekinasuit/obolus/issues/101) over buffering the whole answer.
+[#118](https://github.com/geekinasuit/obolus/issues/118) tracks when to reopen that choice, chiefly
+once a facilitator supports settling after the body through an escrow hold; its first question then
+is whether that needs the gateway to hold a signing key, which it never does. The x402 explainer
+([`docs/x402-ecosystem.html`](docs/x402-ecosystem.html)) covers it under "Why the ordering is the
+interesting part", and the test
 `a_midstream_failure_after_settlement_is_a_known_gap` pins the current behaviour.
 
 ## Serving without payment

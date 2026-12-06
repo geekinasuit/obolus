@@ -223,8 +223,8 @@ The gateway has no refund or retry path for that today; it is the refund / failu
 under [planned work](#what-is-planned-and-where-it-goes) and in [`pricing.md`](pricing.md), and a
 real gap to weigh before running this in production. Settling at the head rather than after the
 body is also a departure from the x402 v2 `authorization` flow's verify → resource → settle →
-respond ordering; [#101](https://github.com/geekinasuit/obolus/issues/101) tracks it and the
-alternatives.
+respond ordering. [#101](https://github.com/geekinasuit/obolus/issues/101) chose it over buffering
+the whole answer, and [#118](https://github.com/geekinasuit/obolus/issues/118) tracks the revisit.
 
 The payment also expires on its own clock, so the wait for the upstream's `200` is bounded by the
 payment window (`maxTimeoutSeconds`, counted from the request's arrival) less a reserve kept for
@@ -313,9 +313,10 @@ Further out and not yet ordered: client-key pass-through, the `anthropic-compat`
 horizontal-scale shared state. So is the refund / failure question from
 [A paid request](#a-paid-request): a stream that fails after settlement leaves the client charged.
 [`pricing.md`](pricing.md) keeps it open, and settling after the body through an escrow hold
-([#118](https://github.com/geekinasuit/obolus/issues/118)) is one candidate. It waits on facilitator
-support, and on whether it needs the gateway to hold a key, which the gateway does not. Two pricing steps are not scheduled either: a genuinely free rate, whose design is still
-a choice between two shapes and which waits until a zero-amount settle is confirmed against a
-real facilitator, and pricing across assets with different decimals, which has no design yet.
+([#118](https://github.com/geekinasuit/obolus/issues/118)) is one candidate. It waits on
+facilitator support, and on whether it needs the gateway to hold a signing key, which it never
+does. Two pricing steps are not scheduled either: a genuinely free rate, whose design is still a
+choice between two shapes and which waits until a zero-amount settle is confirmed against a real
+facilitator, and pricing across assets with different decimals, which has no design yet.
 [`pricing.md`](pricing.md) records what is open about each. These are directions the seams are
 built to honor, not commitments in the current build.
