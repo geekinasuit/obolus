@@ -1,6 +1,7 @@
 name: x402 allowlist staleness
 
-# The out-of-band re-read of the x402 source that #29 asks for. NOT a per-PR gate: the merge gate is
+# The out-of-band re-reads of x402 sources that obolus transcribes: the testnet allowlist (#29) and
+# the facilitator refusal reasons that blame our side (#114). NOT a per-PR gate: the merge gate is
 # hermetic (no network), and this fetches a live third-party page, so it runs on a schedule (and on
 # demand) instead — a red run here means the transcribed allowlist and the source have diverged, or
 # the page could not be read, neither of which should block an unrelated PR.
@@ -49,15 +50,67 @@ jobs:
         env:
           OBOLUS_X402_PAGE: ${{ runner.temp }}/x402-page.md
         run: |
+          # A `run:` step with no `shell:` is `bash -e {0}`, which has no pipefail, so without this a
+          # failing test would be hidden behind `tee` and reported by the grep below as "did not run".
+          set -o pipefail
           cargo test --locked -p obolus \
             the_admitted_lists_still_match_the_live_x402_source \
             -- --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/staleness.log"
           # `cargo test <name>` EXITS 0 when its filter matches NO test — so a rename of the test would
           # silently green this lane while it checks nothing. Assert the test actually ran, in ci.yml's
           # own principle that a probe which cannot run must fail loudly rather than read as clean. (A
-          # real divergence fails the cargo step above under the runner's default `pipefail`; this only
-          # guards the matched-nothing case.)
+          # real divergence fails the cargo line above, through `pipefail`; this only guards the
+          # matched-nothing case.)
           if ! grep -qE 'the_admitted_lists_still_match_the_live_x402_source \.\.\. ok' "$RUNNER_TEMP/staleness.log"; then
             echo "::error::The staleness test did not run — its name matched no test (renamed or moved?). The lane is not actually checking the allowlist."
+            exit 1
+          fi
+
+  refusal-reasons:
+    # OUR_FAULT_REASONS in obolus/src/facilitator.rs lists the refusal reasons that make the gateway
+    # answer 502 instead of 402. It is a transcription of named x402 source files, so a reason added
+    # upstream is a 402 here until someone weighs it. This reads those files at x402 `main` and fails
+    # naming any reason in neither OUR_FAULT_REASONS nor NOT_OUR_FAULT_REASONS.
+    name: refusal reasons vs x402 main
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # A shallow, blob-less, sparse clone: only the files the transcription names are downloaded.
+      # A fetch failure fails the lane HERE, labelled as a fetch fault, distinct from the divergence
+      # and parse fault the test reports.
+      - name: Check out the x402 reason sources
+        run: |
+          if ! git clone --depth 1 --filter=blob:none --sparse --quiet \
+              https://github.com/x402-foundation/x402 "$RUNNER_TEMP/x402"; then
+            echo "::error::Could not clone x402-foundation/x402 — a network or upstream fault, not a divergence."
+            exit 1
+          fi
+          # With a blob-less clone the files themselves download here, so this is a fetch too.
+          if ! git -C "$RUNNER_TEMP/x402" sparse-checkout set --no-cone \
+              /specs/x402-specification-v2.md \
+              /typescript/site/app/facilitator/verify/route.ts \
+              /typescript/site/app/facilitator/settle/route.ts \
+              '/typescript/packages/mechanisms/evm/src/exact/facilitator/*.ts' \
+              /typescript/packages/mechanisms/evm/src/assetCache.ts \
+              /go/mechanisms/evm/exact/facilitator/errors.go; then
+            echo "::error::Could not fetch the x402 source files — a network or upstream fault, not a divergence."
+            exit 1
+          fi
+          echo "x402 main at $(git -C "$RUNNER_TEMP/x402" rev-parse HEAD)"
+
+      # Same shape as the allowlist step above: `pipefail` lets a failing test fail the step with its
+      # own message, `--ignored` runs the otherwise-skipped live test, and the grep fails the lane
+      # if the filter matched no test at all.
+      - name: Diff the transcribed refusal reasons against the live sources
+        env:
+          OBOLUS_X402_CHECKOUT: ${{ runner.temp }}/x402
+        run: |
+          set -o pipefail
+          cargo test --locked -p obolus \
+            the_refusal_reasons_cover_the_live_x402_sources \
+            -- --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/reasons.log"
+          if ! grep -qE 'the_refusal_reasons_cover_the_live_x402_sources \.\.\. ok' "$RUNNER_TEMP/reasons.log"; then
+            echo "::error::The refusal-reason test did not run — its name matched no test (renamed or moved?). The lane is not actually checking the reasons."
             exit 1
           fi

@@ -387,9 +387,9 @@ const SETTLEMENT_PENDING: &str = "settlement_pending";
 /// is `Unavailable` whatever its reason, so a facilitator that puts a client's refusal on a 500 is
 /// still answered with a 502.
 ///
-/// A transcription, pinned 2026-10-02 at x402-foundation/x402 commit `751590a2`, of every reason in
-/// these sources whose trigger is our requirements, our request, or the facilitator's own state,
-/// never the client's payload:
+/// A transcription, first pinned 2026-10-02 at x402-foundation/x402 commit `751590a2` and re-read
+/// 2026-12-06 against `main` at `ab40a491`, of every reason in these sources whose trigger is our
+/// requirements, our request, or the facilitator's own state, never the client's payload:
 ///
 /// * x402 v2 §9 (`specs/x402-specification-v2.md`). `invalid_scheme` and `invalid_network` are
 ///   here because the gateway pins the scheme and network a payment names to an option it
@@ -406,9 +406,19 @@ const SETTLEMENT_PENDING: &str = "settlement_pending";
 ///   emitted nowhere, and `…_failed_to_check_deployment` and `…_failed_to_get_receipt` only by its
 ///   v1 facilitator, so they are left out too.
 ///
-/// Re-verifying it is a diff against those files; a reason added upstream is a 402 here until it
-/// is transcribed. A reason not listed — including one no source names — stays the client's
-/// refusal. Matched exactly, before the reason is bounded for echoing.
+/// Every other reason those sources declare was weighed and left to the client; the test-only
+/// `NOT_OUR_FAULT_REASONS` lists them. A scheduled lane (`x402-staleness.yml`) reads the sources
+/// at x402 `main` and fails naming any reason in neither list, so a reason added upstream is a
+/// 402 here only until that lane's next run flags it (#114).
+///
+/// Two reasons of the Go facilitator core (`go/errors.go`), `no_facilitator_for_network` and
+/// `invalid_v2_requirements`, are ours by trigger but deliberately not listed: the Go reference
+/// server sends them on a 500, which is already a 502 here, and they would differ only behind a
+/// third-party server wrapping that library with another status mapping. Listing them would mean
+/// adding `go/errors.go` to the sources, and weighing its dozen other reasons with it.
+///
+/// A reason not listed — including one no source names — stays the client's refusal. Matched
+/// exactly, before the reason is bounded for echoing.
 const OUR_FAULT_REASONS: &[&str] = &[
     // x402 v2 §9.
     "invalid_scheme",
@@ -433,6 +443,85 @@ const OUR_FAULT_REASONS: &[&str] = &[
     "invalid_exact_evm_failed_to_get_network_config",
     "invalid_exact_evm_failed_to_parse_signature",
     "invalid_exact_evm_required_amount",
+];
+
+/// Every other reason the [`OUR_FAULT_REASONS`] sources declare: weighed, and left as the client's
+/// refusal. Together the two lists are what the transcription considered; the scheduled staleness
+/// lane fails on a reason in neither (#114).
+#[cfg(test)]
+const NOT_OUR_FAULT_REASONS: &[&str] = &[
+    // The client's payment: its authorization, signature, timing, amount, payee or funds.
+    "insufficient_funds",
+    "invalid_payload",
+    "invalid_exact_evm_payload",
+    "invalid_exact_evm_payload_signature",
+    "invalid_exact_evm_signature",
+    "invalid_exact_evm_signature_format",
+    "invalid_exact_evm_non_canonical_signature",
+    "invalid_exact_evm_failed_to_verify_signature",
+    "invalid_exact_evm_payload_missing_signature",
+    "invalid_exact_evm_payload_authorization_valid_after",
+    "invalid_exact_evm_payload_authorization_valid_before",
+    "invalid_exact_evm_payload_authorization_value_mismatch",
+    "invalid_exact_evm_authorization_value",
+    "invalid_exact_evm_payload_recipient_mismatch",
+    "invalid_exact_evm_nonce_already_used",
+    "invalid_exact_evm_insufficient_balance",
+    "invalid_exact_evm_payload_undeployed_smart_wallet",
+    "invalid_exact_evm_verification_failed",
+    "eip6492_factory_not_allowed",
+    "smart_wallet_deployment_failed",
+    "unsupported_payload_type",
+    // Settlement outcomes that a client's authorization, or the chain, can cause.
+    "invalid_exact_evm_transaction_failed",
+    "invalid_exact_evm_transfer_event_mismatch",
+    "invalid_exact_evm_transaction_simulation_failed",
+    "invalid_exact_evm_failed_to_execute_transfer",
+    "invalid_transaction_state",
+    // Declared in the Go facilitator but emitted nowhere, or only by its v1 facilitator.
+    "invalid_exact_evm_failed_to_check_nonce",
+    "invalid_exact_evm_failed_to_get_balance",
+    "invalid_exact_evm_failed_to_check_deployment",
+    "invalid_exact_evm_failed_to_get_receipt",
+    // Transfer methods Obolus never advertises (Permit2, an ERC-20 approval, EIP-2612): only a
+    // payment of a kind we did not offer can raise them.
+    "invalid_permit2_spender",
+    "invalid_permit2_recipient_mismatch",
+    "invalid_permit2_signature",
+    "permit2_deadline_expired",
+    "permit2_not_yet_valid",
+    "permit2_amount_mismatch",
+    "permit2_token_mismatch",
+    "permit2_allowance_required",
+    "permit2_simulation_failed",
+    "permit2_insufficient_balance",
+    "permit2_proxy_not_deployed",
+    "permit2_invalid_amount",
+    "permit2_invalid_destination",
+    "permit2_invalid_owner",
+    "permit2_payment_too_early",
+    "permit2_invalid_nonce",
+    "permit2_2612_amount_mismatch",
+    "invalid_erc20_approval_extension_format",
+    "erc20_approval_from_mismatch",
+    "erc20_approval_asset_mismatch",
+    "erc20_approval_spender_not_permit2",
+    "erc20_approval_tx_wrong_target",
+    "erc20_approval_tx_wrong_selector",
+    "erc20_approval_tx_wrong_spender",
+    "erc20_approval_tx_invalid_calldata",
+    "erc20_approval_tx_signer_mismatch",
+    "erc20_approval_tx_invalid_signature",
+    "erc20_approval_tx_parse_failed",
+    "erc20_approval_tx_failed",
+    "erc20_approval_broadcast_failed",
+    "invalid_eip2612_extension_format",
+    "eip2612_from_mismatch",
+    "eip2612_asset_mismatch",
+    "eip2612_spender_not_permit2",
+    "eip2612_deadline_expired",
+    // Non-terminal; handled on its own as `SETTLEMENT_PENDING`.
+    "settlement_pending",
 ];
 
 /// The [`OUR_FAULT_REASONS`] entry `reason` names, if any. Returns our constant rather than the
@@ -1807,5 +1896,306 @@ mod delegated_tests {
             r#"{{"success":false,"errorReason":"{huge}","transaction":"","network":"eip155:84532"}}"#
         );
         assert_eq!(settle_against(&body).await, Ok(refusal("settlement did not complete", "")));
+    }
+}
+
+/// Whether the refusal-reason transcription still covers its sources (#114).
+///
+/// The extractors read the x402 files [`OUR_FAULT_REASONS`] names and return every reason they
+/// declare. The scheduled lane checks out those files at x402 `main` and runs
+/// `the_refusal_reasons_cover_the_live_x402_sources` against them; the other tests here pin the
+/// extractors on small fixtures, so the hermetic gate checks the parsing without a network.
+#[cfg(test)]
+mod reason_staleness {
+    use super::{our_fault, NOT_OUR_FAULT_REASONS, OUR_FAULT_REASONS};
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    /// How the TypeScript sources declare a reason: an exported `Err…` constant. Other exported
+    /// constants (a network name, a contract address) are reason-shaped but are not reasons.
+    const TS_ERR_MARKER: &str = "export const Err";
+
+    /// A reason as the sources write one: lower-case ASCII letters, digits and underscores.
+    fn is_reason(s: &str) -> bool {
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    }
+
+    /// The string literal that follows `rest` once whitespace (newlines included) is skipped, if
+    /// `rest` starts with `=` or `:` (per `sep`) and the literal is reason-shaped.
+    fn literal_after(rest: &str, sep: char) -> Option<String> {
+        let rest = rest.trim_start().strip_prefix(sep)?.trim_start().strip_prefix('"')?;
+        let value = &rest[..rest.find('"')?];
+        is_reason(value).then(|| value.to_string())
+    }
+
+    /// Every reason assigned as `<marker><Identifier> = "reason"`, across line breaks: a TypeScript
+    /// `export const ErrX =` with its value wrapped onto the next line, or a Go `ErrX = "…"` in a
+    /// gofmt-aligned const block. An assignment that is not a literal (Go's `= evm.ErrX`) is skipped.
+    fn assigned_reasons(src: &str, marker: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        for (at, _) in src.match_indices(marker) {
+            // `Err` must start an identifier, not sit inside one.
+            let before = src[..at].chars().next_back();
+            if before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+                continue;
+            }
+            let rest = &src[at + marker.len()..];
+            let ident_len = rest.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(rest.len());
+            if let Some(reason) = literal_after(&rest[ident_len..], '=') {
+                found.push(reason);
+            }
+        }
+        found
+    }
+
+    /// Every reason written inline as `invalidReason: "…"` or `errorReason: "…"`.
+    fn field_reasons(src: &str) -> Vec<String> {
+        ["invalidReason", "errorReason"]
+            .iter()
+            .flat_map(|field| src.match_indices(field).map(move |(at, _)| at + field.len()))
+            .filter_map(|after| literal_after(&src[after..], ':'))
+            .collect()
+    }
+
+    /// Whether `line` is the numbered top-level heading `n` of the spec, in either form it has used:
+    /// `**9. Error Handling**` or `## 9. Error Handling`.
+    fn is_spec_heading(line: &str, n: &str) -> bool {
+        let text = if let Some(t) = line.strip_prefix("**") {
+            t
+        } else if line.starts_with('#') {
+            line.trim_start_matches('#').trim_start()
+        } else {
+            return false;
+        };
+        text.starts_with(&format!("{n}. "))
+    }
+
+    /// The codes x402 v2 §9 lists: the first `**\`code\`**` of each bullet between the section 9 and
+    /// section 10 headings. Other backticked words in a bullet are prose, not codes.
+    fn spec_section_9_codes(md: &str) -> Result<Vec<String>, String> {
+        let mut lines = md.lines().skip_while(|line| !is_spec_heading(line, "9"));
+        if lines.next().is_none() {
+            return Err("no section 9 heading".to_string());
+        }
+        let codes: Vec<String> = lines
+            .take_while(|line| !is_spec_heading(line, "10"))
+            .filter_map(|line| {
+                let rest = line.trim_start().strip_prefix("- **`")?;
+                let code = &rest[..rest.find('`')?];
+                is_reason(code).then(|| code.to_string())
+            })
+            .collect();
+        if codes.is_empty() {
+            return Err("section 9 lists no codes".to_string());
+        }
+        Ok(codes)
+    }
+
+    fn read(root: &Path, relative: &str) -> String {
+        let path = root.join(relative);
+        std::fs::read_to_string(&path).unwrap_or_else(|e| {
+            panic!("PARSE FAULT: could not read {} ({e}); the checkout or the source layout moved", path.display())
+        })
+    }
+
+    /// Every reason the sources under `root` (an x402 checkout) declare. Panics as a PARSE FAULT,
+    /// never as a divergence, when a file is missing or a source that must name reasons names none.
+    fn reasons_in_checkout(root: &Path) -> BTreeSet<String> {
+        let mut reasons = BTreeSet::new();
+        let mut take = |what: &str, found: Vec<String>, required: bool| {
+            assert!(
+                !(required && found.is_empty()),
+                "PARSE FAULT: {what} yielded no reasons; its layout changed. This is not a divergence."
+            );
+            reasons.extend(found);
+        };
+
+        let spec = read(root, "specs/x402-specification-v2.md");
+        let codes = spec_section_9_codes(&spec).unwrap_or_else(|e| panic!("PARSE FAULT: the x402 v2 spec: {e}"));
+        take("the spec's section 9", codes, true);
+
+        for route in ["verify", "settle"] {
+            let src = read(root, &format!("typescript/site/app/facilitator/{route}/route.ts"));
+            take(&format!("the {route} route"), field_reasons(&src), true);
+        }
+
+        let dir = root.join("typescript/packages/mechanisms/evm/src/exact/facilitator");
+        let entries = std::fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("PARSE FAULT: could not list {} ({e})", dir.display()));
+        let mut declared = Vec::new();
+        for entry in entries {
+            let path = entry.unwrap().path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            // A co-located test file asserts on reasons rather than declaring them.
+            if name.ends_with(".ts") && !name.ends_with(".test.ts") {
+                let src = std::fs::read_to_string(&path).unwrap();
+                declared.extend(assigned_reasons(&src, TS_ERR_MARKER));
+                declared.extend(field_reasons(&src));
+            }
+        }
+        take("the TypeScript exact-EVM facilitator", declared, true);
+
+        let asset_cache = read(root, "typescript/packages/mechanisms/evm/src/assetCache.ts");
+        let mut cached = assigned_reasons(&asset_cache, TS_ERR_MARKER);
+        cached.extend(field_reasons(&asset_cache));
+        take("assetCache.ts", cached, false);
+
+        let go = read(root, "go/mechanisms/evm/exact/facilitator/errors.go");
+        take("the Go exact-EVM facilitator's errors.go", assigned_reasons(&go, "Err"), true);
+
+        reasons
+    }
+
+    #[test]
+    #[ignore = "network: the scheduled staleness lane checks out x402 to $OBOLUS_X402_CHECKOUT"]
+    fn the_refusal_reasons_cover_the_live_x402_sources() {
+        let root = std::env::var("OBOLUS_X402_CHECKOUT")
+            .expect("set OBOLUS_X402_CHECKOUT to an x402 checkout holding the sources");
+        let found = reasons_in_checkout(Path::new(&root));
+        let considered: BTreeSet<String> =
+            OUR_FAULT_REASONS.iter().chain(NOT_OUR_FAULT_REASONS).map(|r| r.to_string()).collect();
+
+        // A reason we answer with a 502 that the sources stopped declaring was most likely renamed,
+        // and its new name is a 402 here; or the extractors stopped seeing its file's format. Either
+        // way the transcription no longer holds, so it fails like a new reason does.
+        let ours_gone: Vec<&str> =
+            OUR_FAULT_REASONS.iter().copied().filter(|r| !found.contains(*r)).collect();
+        assert!(
+            ours_gone.is_empty(),
+            "DIVERGENCE: these OUR_FAULT_REASONS entries are no longer declared by the x402 sources \
+             (renamed upstream, or a format the extractors do not read): {ours_gone:?}"
+        );
+        let gone: Vec<&String> = considered.difference(&found).collect();
+        if !gone.is_empty() {
+            // Informational: a left-out reason the sources no longer declare is harmless to keep.
+            eprintln!("INFO: {} considered reason(s) no source declares any more: {gone:?}", gone.len());
+        }
+        let new: Vec<&String> = found.difference(&considered).collect();
+        assert!(
+            new.is_empty(),
+            "DIVERGENCE: the x402 sources declare reasons the transcription never weighed. Decide \
+             whether each blames our side (add it to OUR_FAULT_REASONS) or the client's payment \
+             (add it to NOT_OUR_FAULT_REASONS), in a reviewed change: {new:?}"
+        );
+    }
+
+    #[test]
+    fn the_two_lists_do_not_overlap_or_repeat() {
+        let mut seen = BTreeSet::new();
+        for reason in OUR_FAULT_REASONS.iter().chain(NOT_OUR_FAULT_REASONS) {
+            assert!(is_reason(reason), "{reason:?} is not reason-shaped");
+            assert!(seen.insert(*reason), "{reason:?} is listed twice");
+        }
+    }
+
+    #[test]
+    fn every_reason_left_out_is_answered_as_the_clients() {
+        for reason in NOT_OUR_FAULT_REASONS {
+            assert_eq!(our_fault(Some(reason)), None, "{reason}");
+        }
+    }
+
+    #[test]
+    fn a_wrapped_typescript_constant_is_read() {
+        let src = "export const ErrA = \"reason_a\";\n\
+                   export const ErrB =\n  \"reason_b\";\n\
+                   export const notAReason = \"Some Prose\";\n\
+                   export const network = \"base\";\n\
+                   export const ErrC = Other.ErrD;\n";
+        assert_eq!(assigned_reasons(src, TS_ERR_MARKER), ["reason_a", "reason_b"]);
+    }
+
+    #[test]
+    fn an_aligned_go_const_block_is_read_and_an_alias_skipped() {
+        let src = "const (\n\
+                   \tErrInvalidScheme               = \"invalid_exact_evm_scheme\"\n\
+                   \tErrSettlementPending = evm.ErrSettlementPending\n\
+                   \tMyErrX = \"not_an_err_const\"\n\
+                   )\n\
+                   const ErrStandalone = \"standalone_reason\"\n";
+        assert_eq!(assigned_reasons(src, "Err"), ["invalid_exact_evm_scheme", "standalone_reason"]);
+    }
+
+    #[test]
+    fn inline_reason_fields_are_read() {
+        let src = "return { isValid: false, invalidReason: \"invalid_json\" };\n\
+                   errorReason: \"missing_parameters\",\n\
+                   errorReason: error.message,\n\
+                   invalidReason: Errors.ErrInvalidScheme,\n";
+        assert_eq!(field_reasons(src), ["invalid_json", "missing_parameters"]);
+    }
+
+    #[test]
+    fn the_spec_section_is_read_in_either_heading_form_and_only_its_first_code_counts() {
+        for (nine, ten) in [("**9. Error Handling**", "**10. Security**"), ("## 9. Error Handling", "## 10. Security")] {
+            let md = format!(
+                "- **`not_in_section`**: before it\n{nine}\n\nProse about `invalidMessage`.\n\n\
+                 - **`insufficient_funds`**: no funds\n\
+                 - **`settlement_pending`**: see `SettleResponse` and `errorReason`\n\
+                 {ten}\n- **`eip155:84532`**: a network, after it\n"
+            );
+            assert_eq!(spec_section_9_codes(&md).unwrap(), ["insufficient_funds", "settlement_pending"], "{nine}");
+        }
+    }
+
+    /// A temp directory removed when dropped, a panicking test included.
+    struct TempDir(std::path::PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Write a minimal x402 checkout under a fresh temp dir: each source the lane reads, holding a
+    /// reason or two in that source's own format. `skip` leaves one file out.
+    fn fake_checkout(name: &str, skip: Option<&str>) -> TempDir {
+        let root = std::env::temp_dir().join(format!("obolus-x402-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let files = [
+            ("specs/x402-specification-v2.md", "## 9. Error Handling\n- **`spec_reason`**: x\n## 10. Next\n"),
+            ("typescript/site/app/facilitator/verify/route.ts", "invalidReason: \"verify_reason\",\n"),
+            ("typescript/site/app/facilitator/settle/route.ts", "errorReason: \"settle_reason\",\n"),
+            (
+                "typescript/packages/mechanisms/evm/src/exact/facilitator/errors.ts",
+                "export const ErrA =\n  \"ts_reason\";\nexport const network = \"base\";\n",
+            ),
+            (
+                "typescript/packages/mechanisms/evm/src/exact/facilitator/scheme.test.ts",
+                "expect(result).toEqual({ invalidReason: \"asserted_in_a_test\" });\n",
+            ),
+            ("typescript/packages/mechanisms/evm/src/assetCache.ts", "import { ErrA } from \"./x\";\n"),
+            ("go/mechanisms/evm/exact/facilitator/errors.go", "const (\n\tErrB = \"go_reason\"\n)\n"),
+        ];
+        for (path, body) in files {
+            if Some(path) == skip {
+                continue;
+            }
+            let full = root.join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, body).unwrap();
+        }
+        TempDir(root)
+    }
+
+    #[test]
+    fn a_checkout_is_read_end_to_end() {
+        let root = fake_checkout("whole", None);
+        let found = reasons_in_checkout(&root.0);
+        let expected = ["go_reason", "settle_reason", "spec_reason", "ts_reason", "verify_reason"];
+        assert_eq!(found.iter().map(String::as_str).collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    #[should_panic(expected = "PARSE FAULT")]
+    fn a_missing_source_is_a_parse_fault() {
+        let root = fake_checkout("missing", Some("go/mechanisms/evm/exact/facilitator/errors.go"));
+        reasons_in_checkout(&root.0);
+    }
+
+    #[test]
+    fn a_spec_without_the_section_is_a_parse_fault_not_an_empty_list() {
+        assert!(spec_section_9_codes("# Something else\n").is_err());
+        assert!(spec_section_9_codes("## 9. Error Handling\n\nNo bullets.\n## 10. Next\n").is_err());
     }
 }
