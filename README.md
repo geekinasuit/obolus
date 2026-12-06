@@ -227,13 +227,13 @@ network not on it refuses to boot unless `OBOLUS_ALLOW_MAINNET` names it.
   with the flag.
 - **Comparison is byte-exact.** What the guard checks must be byte-identical to what the gateway
   advertises, or there is a gap between the verified state and the served one. A case- or
-  whitespace-variant of a testnet id is therefore *not* recognised and fails closed. Normalising it
-  belongs upstream in `config::validated_option` ([#14](https://github.com/geekinasuit/obolus/issues/14))
-  — the single per-option seam **both** configuration forms go through — so the *stored* string
-  becomes the canonical one.
-  Not in `parse_accepts`: that is one of the two sites that build a payment option, and the other
-  (the single-chain arm of `main`, which this README's own quickstart uses) would have been left
-  raw.
+  whitespace-variant of a testnet id is therefore *not* recognised and fails closed, and the
+  refusal names the id it is a variant of. Nothing rewrites it into that id: CAIP-2 calls a chain id
+  case-sensitive and defines no normalisation. Two entries that spell one network differently (only
+  surrounding whitespace, or letter case before the first `:`) are refused at startup too, since a
+  client following CAIP-2 sends at most one of them: by this guard unless every spelling not on the
+  allowlist is armed by name, and otherwise as a duplicate option
+  ([#14](https://github.com/geekinasuit/obolus/issues/14)).
 
 The startup log states the resulting posture once, and only where it has been checked — one of three
 lines:

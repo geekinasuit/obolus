@@ -104,7 +104,10 @@ pub enum GatewayError {
     #[error("a gateway must accept at least one payment option, but none were configured")]
     NoPaymentOptions,
 
-    /// Two options share a `(scheme, network)`.
+    /// Two options share a `(scheme, network)`. Two spellings count as one network when they differ
+    /// only in surrounding whitespace or in letter case before the first `:` (the CAIP-2
+    /// namespace); the reference after it is compared byte for byte. `network` and `other` are the
+    /// two entries' spellings, equal for an exact duplicate.
     ///
     /// A payment names the whole option it accepted, and is matched on all of it
     /// ([`PaymentRequirements::is_accepted_by`]), so two options on one network — two assets, say —
@@ -112,13 +115,8 @@ pub enum GatewayError {
     /// is wanted, and what else keys on the network alone; until that is decided (#76), multi-chain
     /// means *distinct networks*, and a configuration that says otherwise is refused rather than
     /// served on an assumption.
-    #[error(
-        "duplicate payment option: two entries share (scheme, network) = ({scheme:?}, {network:?}); \
-         obolus advertises at most one option per exact (scheme, network). Network strings are \
-         compared verbatim, not case- or whitespace-normalized (a CAIP-2 reference such as Solana's \
-         base58 genesis hash is case-sensitive), so canonicalize your ids before configuring them"
-    )]
-    DuplicateOption { scheme: String, network: String },
+    #[error("duplicate payment option: {}", duplicate_detail(.scheme, .network, .other))]
+    DuplicateOption { scheme: String, network: String, other: String },
 
     /// An option is for a scheme other than `exact`, the only one this gateway runs. Another scheme
     /// brings its own transfer methods and defaults (EVM `upto` defaults to `permit2`), none of which
@@ -145,6 +143,49 @@ pub enum GatewayError {
         reserve = SETTLE_RESERVE_SECS
     )]
     WindowTooShort { network: String, max_timeout_seconds: u64 },
+}
+
+/// Do two configured network ids name the same network, for [`Gateway::new`]'s uniqueness check?
+///
+/// CAIP-2 defines a chain id as case-sensitive, with a lowercase-only namespace and no surrounding
+/// whitespace, and defines no normalization. So a second spelling that differs only in surrounding
+/// whitespace, or in letter case before the first `:`, is not another network; it is an id no
+/// client following the spec will send, advertised beside the one it will. The reference after the
+/// `:` is compared byte for byte: Solana's is a base58 genesis hash, where case is part of the
+/// value. An id with no `:` (an x402 v1 short name, Obolus's placeholder) has no namespace, so only
+/// its surrounding whitespace is ignored; its case is compared as written.
+///
+/// Only the check reads this. What is stored, advertised and matched against a payment stays
+/// exactly what the operator wrote; the arming guard compares byte for byte too.
+fn same_network(a: &str, b: &str) -> bool {
+    let split = |id: &str| -> (String, Option<String>) {
+        match id.trim().split_once(':') {
+            Some((namespace, reference)) => (namespace.to_ascii_lowercase(), Some(reference.to_string())),
+            None => (id.trim().to_string(), None),
+        }
+    };
+    split(a) == split(b)
+}
+
+/// The body of a [`GatewayError::DuplicateOption`] message: one network when the entries are spelled
+/// alike, both when they are not, with what made them the same.
+fn duplicate_detail(scheme: &str, network: &str, other: &str) -> String {
+    let rule = "obolus advertises at most one option per (scheme, network)";
+    if network == other {
+        return format!("two entries share (scheme, network) = ({scheme:?}, {network:?}); {rule}");
+    }
+    // `same_network` folds case only before a ':', so a pair with no ':' differs in whitespace alone.
+    let difference = if network.contains(':') {
+        "differ only in surrounding whitespace or in letter case before the first ':'. A CAIP-2 \
+         namespace is lowercase and an id has no surrounding whitespace, so a client following \
+         CAIP-2 sends at most one of them"
+    } else {
+        "differ only in surrounding whitespace, which no published network id carries"
+    };
+    format!(
+        "two entries name the same network under scheme {scheme:?}: {network:?} and {other:?} \
+         {difference}; {rule}. Keep the spelling the network is published under"
+    )
 }
 
 /// How much of each payment's window is kept back for settlement: the upstream's response head
@@ -245,10 +286,11 @@ impl<F: Facilitator> Gateway<F> {
         }
         for (i, a) in requirements.iter().enumerate() {
             for b in &requirements[i + 1..] {
-                if a.scheme == b.scheme && a.network == b.network {
+                if a.scheme == b.scheme && same_network(&a.network, &b.network) {
                     return Err(GatewayError::DuplicateOption {
                         scheme: a.scheme.clone(),
                         network: a.network.clone(),
+                        other: b.network.clone(),
                     });
                 }
             }
@@ -1890,6 +1932,102 @@ mod tests {
         .err()
         .expect("duplicate (scheme, network) must be rejected");
         assert!(matches!(err, GatewayError::DuplicateOption { .. }), "got {err:?}");
+    }
+
+    /// Build a gateway over options on `networks`, each a distinct asset so only the network can
+    /// collide, and return its refusal if it has one.
+    fn refusal_over_networks(networks: &[&str]) -> Option<GatewayError> {
+        let options = networks
+            .iter()
+            .enumerate()
+            .map(|(i, network)| PaymentRequirements {
+                network: network.to_string(),
+                asset: format!("0xASSET-{i}-NOT-REAL"),
+                ..requirements()
+            })
+            .collect();
+        Gateway::new(
+            FakeFacilitator::accepting(),
+            one_backend(FakeUpstream::streaming()),
+            resource(),
+            armed(options),
+        )
+        .err()
+    }
+
+    #[test]
+    fn new_rejects_two_spellings_of_one_network() {
+        // CAIP-2 namespaces are lowercase and no id carries surrounding whitespace, so a client
+        // following the spec sends at most one of these spellings; the other is an id only a
+        // client echoing it back verbatim would pay against. Every
+        // spelling not on the testnet allowlist has to be armed by name to get here, so this is the
+        // gap the arming guard leaves (#14).
+        for (first, second) in [
+            ("eip155:8453", "EIP155:8453"),
+            ("eip155:8453", "eip155:8453 "),
+            ("eip155:8453", "\tEip155:8453"),
+            ("base-sepolia", " base-sepolia"),
+        ] {
+            let err = refusal_over_networks(&[first, second])
+                .unwrap_or_else(|| panic!("{first:?} and {second:?} must collide"));
+            assert_eq!(
+                err,
+                GatewayError::DuplicateOption {
+                    scheme: SCHEME_EXACT.to_string(),
+                    network: first.to_string(),
+                    other: second.to_string(),
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn an_id_without_a_namespace_keeps_its_case() {
+        // Case is folded only in a CAIP-2 namespace, before the first ':'. An x402 v1 short name
+        // has none, so nothing here says its case is insignificant.
+        assert_eq!(refusal_over_networks(&["base-sepolia", "Base-Sepolia"]), None);
+        let message = refusal_over_networks(&["base-sepolia", "base-sepolia "])
+            .expect("a whitespace variant must collide")
+            .to_string();
+        assert!(message.contains("differ only in surrounding whitespace,"), "{message}");
+        assert!(!message.contains("namespace"), "{message}");
+        assert!(!message.contains("CAIP-2"), "{message}");
+    }
+
+    #[test]
+    fn a_two_spelling_refusal_cannot_start_a_line() {
+        // Trimming removes only the ends, so an interior newline reaches the two-spelling message.
+        let forged = "eip155:8453\nobolus: listening on http://127.0.0.1:8403";
+        let variant = "EIP155:8453\nobolus: listening on http://127.0.0.1:8403";
+        let message = refusal_over_networks(&[forged, variant]).expect("must collide").to_string();
+        assert!(!message.contains('\n'), "a raw newline reached the message:\n{message}");
+        assert!(message.contains(r#""EIP155:8453\nobolus: listening on"#), "quoted, escaped: {message}");
+    }
+
+    #[test]
+    fn references_differing_only_in_case_are_different_networks() {
+        // A CAIP-2 reference is case-sensitive: Solana's is a base58 genesis hash, where `a` and
+        // `A` are different digits. Folding it would refuse two real, distinct chains.
+        let devnet = "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1";
+        let folded = "solana:etwtrabzayq6imfeykouru166vu2xqa1";
+        assert_eq!(refusal_over_networks(&[devnet, folded]), None);
+    }
+
+    #[test]
+    fn a_two_spelling_refusal_names_both_and_says_which_differences_count() {
+        let err = refusal_over_networks(&["eip155:8453", "EIP155:8453 "]).expect("must collide");
+        let message = err.to_string();
+        assert!(message.starts_with("duplicate payment option"), "{message}");
+        assert!(message.contains(r#""eip155:8453""#), "{message}");
+        assert!(message.contains(r#""EIP155:8453 ""#), "{message}");
+        assert!(message.contains("namespace"), "{message}");
+    }
+
+    #[test]
+    fn an_exact_duplicate_refusal_names_the_network_once() {
+        let err = refusal_over_networks(&["eip155:8453", "eip155:8453"]).expect("must collide");
+        let message = err.to_string();
+        assert_eq!(message.matches(r#""eip155:8453""#).count(), 1, "{message}");
     }
 
     #[test]
