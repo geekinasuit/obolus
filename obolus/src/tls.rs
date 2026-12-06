@@ -1,4 +1,4 @@
-//! Outbound TLS: the gateway as a client of an `https://` facilitator (#35).
+//! Outbound TLS: the gateway as a client of an `https://` facilitator (#35) or backend (#144).
 //!
 //! The posture, written down because #35 asked for it to be chosen rather than inherited:
 //!
@@ -25,8 +25,8 @@ use rustls::{ClientConfig, RootCertStore};
 
 use crate::arming::legible;
 
-/// The connector the facilitator client is built on. It speaks `https://` with the posture above
-/// and plain `http://` as before, chosen per request by the URL's scheme.
+/// The connector the facilitator and upstream clients are built on. It speaks `https://` with the
+/// posture above and plain `http://` as before, chosen per request by the URL's scheme.
 pub(crate) type HttpsConnector = hyper_rustls::HttpsConnector<HttpConnector>;
 
 /// A connector that trusts the compiled-in roots. What every shipped client uses.

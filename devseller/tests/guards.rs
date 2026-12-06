@@ -750,8 +750,8 @@ const REFUSED_WHEN_EMPTY: &[(&str, &[(&str, &str)])] = &[
 /// [`an_exempt_variable_still_refuses_an_empty_value_for_its_own_reason`] runs every row, so an
 /// exemption cannot quietly become a default.
 const EXEMPT_FROM_EMPTY_REFUSAL: &[(&str, &[(&str, &str)], &str)] = &[
-    // Not an http:// origin.
-    ("OBOLUS_UPSTREAM_URL", &[], "must be an http:// origin"),
+    // Not an http:// or https:// origin.
+    ("OBOLUS_UPSTREAM_URL", &[], "must be an http:// or https:// origin"),
     // Not a whole number, and read only under `timeout`.
     (
         "OBOLUS_DEV_SETTLE_DELAY_SECS",
@@ -997,16 +997,15 @@ fn a_non_evm_testnet_is_not_refused_for_its_recipient_shape() {
 
 /// An upstream URL the client cannot speak to is refused at startup, not at the first request.
 ///
-/// `https://` rather than some arbitrary non-URL, because it is both the mistake an operator
-/// actually makes and the value that discriminates the check from its nearest correct-looking
-/// relative: `"https://…"` contains `http`, so a guard keyed on containment rather than on the
-/// scheme prefix accepts it and the refusal moves to request time, where a client author reads a
-/// dead upstream as their own payment failing.
+/// `httpx://` rather than some arbitrary non-URL, because it discriminates the check from its
+/// nearest correct-looking relatives: it contains `http` and starts with it, so a guard keyed on
+/// containment or on the bare prefix accepts it and the refusal moves to request time, where a
+/// client author reads a dead upstream as their own payment failing.
 #[test]
-fn an_upstream_url_that_is_not_plain_http_refuses_to_start() {
-    let run = run(&[("OBOLUS_UPSTREAM_URL", "https://127.0.0.1:9")]);
+fn an_upstream_url_that_is_neither_http_nor_https_refuses_to_start() {
+    let run = run(&[("OBOLUS_UPSTREAM_URL", "httpx://127.0.0.1:9")]);
 
-    run.must_say("must be an http:// origin");
+    run.must_say("must be an http:// or https:// origin");
     // The remedy matters as much as the refusal: an operator who only wanted to test payments does
     // not need an upstream at all, and nothing else says so.
     run.must_say("Unset it to serve a canned response");
@@ -1015,11 +1014,11 @@ fn an_upstream_url_that_is_not_plain_http_refuses_to_start() {
 
 #[test]
 fn a_refused_upstream_url_does_not_print_its_credential() {
-    let run = run(&[("OBOLUS_UPSTREAM_URL", "https://key:s3cret@api.example/v1?apiKey=s3cret")]);
+    let run = run(&[("OBOLUS_UPSTREAM_URL", "ftp://key:s3cret@api.example/v1?apiKey=s3cret")]);
 
     run.must_have_refused_during_startup();
     run.must_not_say("s3cret");
-    run.must_say(r#""https://api.example/v1" (userinfo, query not shown)"#);
+    run.must_say(r#""ftp://api.example/v1" (userinfo, query not shown)"#);
 }
 
 /// The hazard publishing this binary creates: accept-mode plus a real upstream is an

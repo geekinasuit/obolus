@@ -250,12 +250,10 @@ async fn main() -> anyhow::Result<()> {
             // Fail fast, symmetric with the facilitator URL above. Case-insensitive, so `HTTP://` is
             // accepted rather than rejected as a typo. Left to request time, a bad scheme 502s every
             // paid request while /health still reports OK.
-            if !upstream_url.to_ascii_lowercase().starts_with("http://") {
+            if !obolus::upstream::is_reachable_origin(&upstream_url) {
                 anyhow::bail!(
-                    "OBOLUS_UPSTREAM_URL must be an http:// origin (got {}): the \
-                     upstream client speaks plain HTTP only (TLS to backends is #144), so an https:// or \
-                     schemeless URL cannot reach the model. Put a local http proxy in front of a \
-                     TLS upstream if needed.",
+                    "OBOLUS_UPSTREAM_URL must be an http:// or https:// origin (got {}): a \
+                     schemeless URL, or any other scheme, cannot reach the model.",
                     RedactedUrl::new(&upstream_url)
                 );
             }

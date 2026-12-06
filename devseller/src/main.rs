@@ -104,7 +104,8 @@ nothing.
 
 WHERE IT LISTENS, AND WHAT IS BEHIND IT
     OBOLUS_ADDR                   bind address (default 127.0.0.1:8404 — see REFUSALS)
-    OBOLUS_UPSTREAM_URL           http:// origin of a real model; unset serves a canned response
+    OBOLUS_UPSTREAM_URL           http:// or https:// origin of a real model; unset serves a
+                                  canned response
     OBOLUS_RESOURCE               resource id in the challenge (default: this address)
     OBOLUS_DESCRIPTION            human description in the challenge
     OBOLUS_MAX_OUTPUT_TOKENS      the largest max_tokens a paid request may carry (default 4096),
@@ -259,10 +260,10 @@ async fn main() -> anyhow::Result<()> {
     let upstream: Arc<dyn Upstream> = match &upstream_url {
         None => Arc::new(CannedUpstream),
         Some(url) => {
-            if !url.to_ascii_lowercase().starts_with("http://") {
+            if !obolus::upstream::is_reachable_origin(url) {
                 anyhow::bail!(
-                    "OBOLUS_UPSTREAM_URL must be an http:// origin (got {}): the upstream \
-                     client speaks plain HTTP only. Unset it to serve a canned response instead.",
+                    "OBOLUS_UPSTREAM_URL must be an http:// or https:// origin (got {}). Unset it to \
+                     serve a canned response instead.",
                     RedactedUrl::new(url)
                 );
             }

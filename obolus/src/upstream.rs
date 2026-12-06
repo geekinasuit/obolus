@@ -23,9 +23,18 @@ use axum::http::{
     Request, StatusCode,
 };
 use http_body_util::Full;
-use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
+
+use crate::tls::{self, HttpsConnector};
+
+/// Whether `url` names an origin the upstream client can reach: `http://` or `https://`, the scheme
+/// matched case-insensitively. Every place that accepts an upstream origin at startup asks this, so
+/// the accepted schemes are decided once.
+pub fn is_reachable_origin(url: &str) -> bool {
+    let lowered = url.to_ascii_lowercase();
+    lowered.starts_with("http://") || lowered.starts_with("https://")
+}
 
 /// Why the upstream service could not be reached or refused to start a response.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -240,9 +249,9 @@ const DEFAULT_HEAD_TIMEOUT: Duration = Duration::from_secs(600);
 /// the gateway has decided whether to charge. That timing is the whole point of the head/body
 /// split — see [`crate::gateway`].
 ///
-/// It speaks plain HTTP: Ollama is a local origin (`http://127.0.0.1:11434`). A hosted
-/// OpenAI-compatible API behind HTTPS is reached through a local http→https proxy until this
-/// client is built on the facilitator's TLS connector (`crate::tls`), which is #144.
+/// It speaks `http://` to a local origin such as Ollama (`http://127.0.0.1:11434`) and `https://`
+/// to a hosted one, on the same connector as the facilitator client (`crate::tls`): compiled-in
+/// roots, verification always on.
 ///
 /// The type deliberately has no `Debug` derive: the bearer is a live credential, and a derived
 /// `Debug` is the usual way one leaks into a log line or a panic message.
@@ -250,7 +259,7 @@ pub struct OllamaUpstream {
     /// Origin only — scheme + host + port, no trailing slash, no path
     /// (e.g. `http://127.0.0.1:11434`). The endpoint path is appended per request.
     base_url: String,
-    client: Client<HttpConnector, Full<Bytes>>,
+    client: Client<HttpsConnector, Full<Bytes>>,
     /// Deadline for the response head to arrive; see [`DEFAULT_HEAD_TIMEOUT`].
     head_timeout: Duration,
     /// The `Authorization: Bearer …` value sent upstream, if any. `None` for a keyless origin
@@ -260,16 +269,22 @@ pub struct OllamaUpstream {
 }
 
 impl OllamaUpstream {
-    /// Build a proxy to the Ollama origin at `base_url` (e.g. `http://127.0.0.1:11434`).
+    /// Build a proxy to the origin at `base_url` (e.g. `http://127.0.0.1:11434`, or an `https://`
+    /// hosted API), trusting the compiled-in roots for an `https://` one.
     ///
     /// The client pools connections, so construct one and share it; a fresh client per request
     /// would defeat keep-alive.
     pub fn new(base_url: impl Into<String>) -> Self {
+        Self::with_connector(base_url, tls::connector())
+    }
+
+    /// [`new`](Self::new) over a given connector. Tests pass one that trusts a CA they minted.
+    fn with_connector(base_url: impl Into<String>, connector: HttpsConnector) -> Self {
         // Trim trailing slashes so a base of `http://host:11434/` (common in hand-entered config)
         // does not produce `//v1/chat/completions` — Ollama would 404 that. The endpoint path is
         // always joined with a single leading slash.
         let base_url = base_url.into().trim_end_matches('/').to_string();
-        let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+        let client = Client::builder(TokioExecutor::new()).build::<_, Full<Bytes>>(connector);
         Self { base_url, client, head_timeout: DEFAULT_HEAD_TIMEOUT, bearer: None }
     }
 
@@ -331,7 +346,9 @@ impl Upstream for OllamaUpstream {
                         self.head_timeout
                     ))
                 })?
-                .map_err(|e| UpstreamError(format!("could not reach upstream: {e}")))?;
+                // With its causes: over TLS the reason an operator can act on (an unknown issuer, a
+                // certificate for another name) is in them, not in the client's own message.
+                .map_err(|e| UpstreamError(format!("could not reach upstream: {}", tls::with_causes(&e))))?;
 
             // Split the head off and hand the still-streaming body straight back. Do NOT await or
             // collect the body here: the gateway commits payment at head-time, so buffering the body
@@ -668,5 +685,183 @@ mod tests {
         let second_body = axum::body::to_bytes(second.body, usize::MAX).await.unwrap();
         assert_eq!(&second_body[..], b"one-shot-marker");
         assert_eq!(fake_calls.count(), 1, "reaching the second backend did not touch the first");
+    }
+
+    // --- https ------------------------------------------------------------------------------------
+
+    use crate::tls::test_support::{serve_tls, TestCa};
+
+    /// A completions endpoint that answers `ok` and counts the requests that reached it; a request
+    /// whose handshake fails never does.
+    fn counting_app() -> (Router, Arc<Mutex<usize>>) {
+        let reached = Arc::new(Mutex::new(0usize));
+        let reached_for_server = reached.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let reached = reached_for_server.clone();
+                async move {
+                    *reached.lock().unwrap() += 1;
+                    "ok"
+                }
+            }),
+        );
+        (app, reached)
+    }
+
+    #[tokio::test]
+    async fn an_https_upstream_is_reached_over_a_trusted_certificate() {
+        let ca = TestCa::new();
+        let (app, reached) = counting_app();
+        let base = serve_tls(&ca, &["127.0.0.1"], "127.0.0.1", app).await;
+
+        let response =
+            OllamaUpstream::with_connector(base, ca.connector()).forward(Bytes::new()).await.unwrap();
+        assert_eq!(response.status, StatusCode::OK);
+        let body = axum::body::to_bytes(response.body, usize::MAX).await.unwrap();
+        assert_eq!(&body[..], b"ok");
+        assert_eq!(*reached.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_upper_case_https_scheme_still_speaks_tls() {
+        // The startup check accepts `HTTPS://`. The connector must then treat it as TLS too: a
+        // client that sent plain HTTP to this server would fail the handshake and never reach it.
+        let ca = TestCa::new();
+        let (app, reached) = counting_app();
+        let base = serve_tls(&ca, &["127.0.0.1"], "127.0.0.1", app).await.replacen("https", "HTTPS", 1);
+
+        let response =
+            OllamaUpstream::with_connector(base, ca.connector()).forward(Bytes::new()).await.unwrap();
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(*reached.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_shipped_client_refuses_a_certificate_its_roots_do_not_vouch_for() {
+        // `new` is what the binary builds: the compiled-in roots, which know nothing of this
+        // test's CA. A client that skipped verification would reach the endpoint.
+        let ca = TestCa::new();
+        let (app, reached) = counting_app();
+        let base = serve_tls(&ca, &["127.0.0.1"], "127.0.0.1", app).await;
+
+        let Err(UpstreamError(detail)) = OllamaUpstream::new(base).forward(Bytes::new()).await else {
+            panic!("an untrusted certificate must be refused");
+        };
+        assert!(detail.contains("UnknownIssuer"), "the cause should name the issuer: {detail}");
+        assert_eq!(*reached.lock().unwrap(), 0, "no request may cross a refused handshake");
+    }
+
+    #[tokio::test]
+    async fn a_certificate_for_another_name_is_refused() {
+        // Trusted issuer, wrong name: checking only the chain would accept it.
+        let ca = TestCa::new();
+        let (app, reached) = counting_app();
+        let base = serve_tls(&ca, &["model.example"], "127.0.0.1", app).await;
+
+        let Err(UpstreamError(detail)) =
+            OllamaUpstream::with_connector(base, ca.connector()).forward(Bytes::new()).await
+        else {
+            panic!("a certificate for another name must be refused");
+        };
+        assert!(detail.contains("not valid for name"), "the cause should name the mismatch: {detail}");
+        assert_eq!(*reached.lock().unwrap(), 0, "no request may cross a refused handshake");
+    }
+
+    #[tokio::test]
+    async fn a_refused_handshake_does_not_print_a_credential_in_the_url() {
+        let ca = TestCa::new();
+        let (app, _) = counting_app();
+        let base = serve_tls(&ca, &["127.0.0.1"], "127.0.0.1", app).await;
+        let base = base.replacen("https://", "https://key:s3cret@", 1);
+
+        let Err(UpstreamError(detail)) = OllamaUpstream::new(base).forward(Bytes::new()).await else {
+            panic!("an untrusted certificate must be refused");
+        };
+        assert!(!detail.contains("s3cret"), "{detail}");
+    }
+
+    #[tokio::test]
+    async fn a_handshake_that_never_completes_is_bounded_by_the_head_timeout() {
+        // TLS adds a wait plain HTTP does not have: a peer that accepts the connection and never
+        // answers the ClientHello. The head deadline wraps the whole request, handshake included.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let held_for_server = held.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                held_for_server.lock().unwrap().push(stream);
+            }
+        });
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            OllamaUpstream::new(format!("https://{addr}"))
+                .with_head_timeout(Duration::from_millis(150))
+                .forward(Bytes::new()),
+        )
+        .await
+        .expect("head_timeout must bound a stalled handshake");
+        let Err(UpstreamError(detail)) = result else { panic!("a stalled handshake must fail") };
+        assert!(detail.contains("no response head"), "{detail}");
+    }
+
+    /// Fires its sender when dropped, so a test can tell that the server stopped streaming a body.
+    struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
+
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            if let Some(sender) = self.0.take() {
+                let _ = sender.send(());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_https_response_closes_its_connection() {
+        // A response the gateway drops partway (a failed settle, a cancelled client) must close the
+        // upstream connection, so the backend stops generating. Over plain HTTP the gateway tests
+        // check this; here it has to hold through rustls too. The server streams one chunk and then
+        // waits forever, holding a signal that fires only when hyper drops the body, which it does
+        // when the connection closes.
+        let (stopped, stopped_rx) = tokio::sync::oneshot::channel();
+        let stopped = Arc::new(Mutex::new(Some(stopped)));
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let signal = DropSignal(stopped.lock().unwrap().take());
+                async move {
+                    let first = futures_util::stream::once(async {
+                        Ok::<Bytes, std::convert::Infallible>(Bytes::from_static(b"data: first\n\n"))
+                    });
+                    let never = futures_util::stream::once(async move {
+                        let _signal = signal;
+                        std::future::pending::<()>().await;
+                        Ok::<Bytes, std::convert::Infallible>(Bytes::new())
+                    });
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from_stream(first.chain(never)))
+                        .unwrap()
+                }
+            }),
+        );
+        let ca = TestCa::new();
+        let base = serve_tls(&ca, &["127.0.0.1"], "127.0.0.1", app).await;
+        // Held across the wait: dropping the client would tear down its pool and close every
+        // connection, and the test could not tell that from the close it is checking.
+        let upstream = OllamaUpstream::with_connector(base, ca.connector());
+
+        let response = upstream.forward(Bytes::new()).await.unwrap();
+        assert_eq!(response.status, StatusCode::OK);
+        drop(response);
+
+        tokio::time::timeout(Duration::from_secs(5), stopped_rx)
+            .await
+            .expect("the upstream connection must close once its response is dropped")
+            .unwrap();
+        drop(upstream);
     }
 }
