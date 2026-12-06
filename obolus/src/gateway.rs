@@ -1607,8 +1607,8 @@ mod tests {
         // escrow, or settlement in trailers — see the module docs.
         //
         // Settling at the head also departs from x402 v2 §6.1's `authorization` ordering (verify →
-        // resource → settle → respond). #101 holds this as stream-through, documented, while the
-        // alternatives are evaluated.
+        // resource → settle → respond). #101 chose stream-through, documented, over buffering;
+        // #118 tracks settling after the body instead.
         let (app, calls) = app_with(FakeFacilitator::accepting(), FakeUpstream::failing_midstream());
         let (status, headers, body, errored) =
             send_partial(app, completion_request(Some(&x402::encode_payment(&payment())))).await;
