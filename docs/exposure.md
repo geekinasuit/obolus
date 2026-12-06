@@ -12,9 +12,9 @@ certificate and its private key, and the gateway holds none. That is the same "h
 sign with" posture the rest of the design keeps, and it is why none of the options below ask the
 gateway to bind a routable interface.
 
-This is **inbound** TLS: clients reaching the gateway. The gateway reaching an `https` facilitator is
-**outbound** TLS, a different direction with a different answer, covered in the README's
-[Facilitator TLS](../README.md#facilitator-tls).
+This is **inbound** TLS: clients reaching the gateway. The gateway reaching an `https` facilitator or
+backend is **outbound** TLS, a different direction with a different answer, covered in the README's
+[Outbound TLS](../README.md#outbound-tls).
 
 ## Whatever you put in front, set `OBOLUS_RESOURCE`
 

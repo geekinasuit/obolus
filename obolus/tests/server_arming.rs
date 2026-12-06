@@ -1470,11 +1470,10 @@ fn a_refused_url_does_not_print_its_credential() {
     facilitator.must_not_say("s3cret");
     facilitator.must_say(r#""ftp://x402.org/facilitator" (userinfo not shown)"#);
 
-    // The upstream still refuses https: outbound TLS reaches only the facilitator so far.
-    let upstream = run(&[("OBOLUS_UPSTREAM_URL", "https://key:s3cret@api.example/v1")]);
+    let upstream = run(&[("OBOLUS_UPSTREAM_URL", "ftp://key:s3cret@api.example/v1")]);
     upstream.must_have_refused_during_startup();
     upstream.must_not_say("s3cret");
-    upstream.must_say(r#""https://api.example/v1" (userinfo not shown)"#);
+    upstream.must_say(r#""ftp://api.example/v1" (userinfo not shown)"#);
 }
 
 #[test]

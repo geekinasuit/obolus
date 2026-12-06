@@ -421,14 +421,9 @@ pub enum BackendError {
     #[error("backend config has a backend with an empty id; id names the backend and must be set")]
     EmptyId,
 
-    /// A `baseUrl` that is not an `http://` origin. The upstream client speaks plain HTTP only.
-    /// Carries the URL redacted: this refusal is printed, and a hosted origin refused here is the
-    /// likeliest URL to carry a key.
-    #[error(
-        "backend {id:?}: baseUrl must be an http:// origin (got {base_url}). The upstream client \
-         speaks plain HTTP only (TLS to backends is #144), so reach a TLS origin through a local \
-         http→https proxy."
-    )]
+    /// A `baseUrl` that is neither an `http://` nor an `https://` origin. Carries the URL redacted:
+    /// this refusal is printed, and a hosted origin refused here is the likeliest URL to carry a key.
+    #[error("backend {id:?}: baseUrl must be an http:// or https:// origin (got {base_url})")]
     BadBaseUrl { id: String, base_url: RedactedUrl },
 
     /// A `keyFile` on a `kind` that sends no credential. Flagged rather than ignored: an operator
@@ -833,9 +828,8 @@ where
     if id.trim().is_empty() {
         return Err(BackendError::EmptyId);
     }
-    // http:// only, for the reason main.rs rejects a non-http OBOLUS_UPSTREAM_URL: the client wires
-    // no TLS, so an https:// origin would fail every request. Case-insensitive so `HTTP://` passes.
-    if !base_url.to_ascii_lowercase().starts_with("http://") {
+    // Refused here rather than left to fail every request while /health reports OK.
+    if !crate::upstream::is_reachable_origin(&base_url) {
         return Err(BackendError::BadBaseUrl { id, base_url: RedactedUrl::new(&base_url) });
     }
     if models.iter().any(|m| m.trim().is_empty()) {
@@ -1152,20 +1146,30 @@ mod tests {
     }
 
     #[test]
-    fn a_non_http_base_url_is_rejected() {
-        let raw = r#"[{"id":"x","kind":"ollama","baseUrl":"https://secure.example"}]"#;
-        let err = load_backends(raw, T, no_key).unwrap_err();
-        assert!(matches!(&err, BackendError::BadBaseUrl { .. }), "got {err:?}");
-        assert!(err.to_string().contains("proxy"), "steers to the proxy pattern: {err}");
+    fn a_base_url_that_is_neither_http_nor_https_is_rejected() {
+        for base in ["ftp://h.example", "h.example:11434", "httpx://h.example"] {
+            let raw = format!(r#"[{{"id":"x","kind":"ollama","baseUrl":"{base}"}}]"#);
+            let err = load_backends(&raw, T, no_key).unwrap_err();
+            assert!(matches!(&err, BackendError::BadBaseUrl { .. }), "{base}: got {err:?}");
+            assert!(err.to_string().contains("http:// or https://"), "{err}");
+        }
+    }
+
+    #[test]
+    fn an_https_base_url_is_accepted_in_either_case() {
+        for base in ["https://api.example", "HTTPS://api.example"] {
+            let raw = format!(r#"[{{"id":"x","kind":"ollama","baseUrl":"{base}"}}]"#);
+            assert!(load_backends(&raw, T, no_key).is_ok(), "{base}");
+        }
     }
 
     #[test]
     fn a_refused_base_url_does_not_print_its_credential() {
-        let raw = r#"[{"id":"x","kind":"ollama","baseUrl":"https://key:s3cret@h.example/v1?apiKey=s3cret"}]"#;
+        let raw = r#"[{"id":"x","kind":"ollama","baseUrl":"ftp://key:s3cret@h.example/v1?apiKey=s3cret"}]"#;
         let err = load_backends(raw, T, no_key).unwrap_err();
         assert!(!err.to_string().contains("s3cret"), "{err}");
         assert!(!format!("{err:?}").contains("s3cret"), "{err:?}");
-        assert!(err.to_string().contains(r#""https://h.example/v1""#), "still names the origin: {err}");
+        assert!(err.to_string().contains(r#""ftp://h.example/v1""#), "still names the origin: {err}");
     }
 
     #[test]
