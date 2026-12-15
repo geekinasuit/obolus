@@ -38,7 +38,7 @@ use obolus::config::{
 };
 use obolus::backends::{load_backends, Backends};
 use obolus::facilitator::DelegatedFacilitator;
-use obolus::facilitator_key::FacilitatorKey;
+use obolus::facilitator_key::{KeyFiles, KEY_FILE_VAR, SETTLE_KEY_FILE_VAR, VERIFY_KEY_FILE_VAR};
 use obolus::gateway::{router, Access, Gateway, SETTLE_RESERVE_SECS};
 use obolus::pricing::{CostPlus, PriceDeterminer, Promotional, StaticPrice, TokenPrice};
 use obolus::telemetry::LineSink;
@@ -46,9 +46,6 @@ use obolus::x402::PaymentRequirements;
 
 /// Deliberately not 8402, which x402 client-side tooling tends to bind.
 const DEFAULT_ADDR: &str = "127.0.0.1:8403";
-
-/// Names the file holding the facilitator's bearer token, when it requires one.
-const FACILITATOR_KEY_FILE_VAR: &str = "OBOLUS_FACILITATOR_KEY_FILE";
 
 /// Ollama's default local origin: plain HTTP on loopback. The safe default upstream — overridden
 /// with `OBOLUS_UPSTREAM_URL` for a remote or proxied model server.
@@ -181,22 +178,13 @@ async fn main() -> anyhow::Result<()> {
     // The credential a hosted facilitator may require, from a file rather than the URL: a key in
     // the URL's path would be printed, and one in its query would be broken by the /verify and
     // /settle suffixes. Read here so an unusable file refuses the launch; re-read before each call.
-    let facilitator = match std::env::var(FACILITATOR_KEY_FILE_VAR).ok() {
-        None => facilitator,
-        Some(path) if path.trim().is_empty() => anyhow::bail!(
-            "{FACILITATOR_KEY_FILE_VAR} is set but empty: unset it to send no key, or name the \
-             file holding the facilitator's bearer token"
-        ),
-        Some(path) => {
-            let key = FacilitatorKey::load(&path)
-                .map_err(|e| anyhow::anyhow!("{FACILITATOR_KEY_FILE_VAR}: {e}"))?;
-            facilitator
-                .with_key(key)
-                .map_err(|e| anyhow::anyhow!("{FACILITATOR_KEY_FILE_VAR}: {e}"))?
-        }
-    };
-    // For the startup line, which is printed after the facilitator has moved into the gateway.
-    let facilitator_has_key = facilitator.has_key();
+    // A facilitator that binds each token to one path takes a file per call instead.
+    let key_files = KeyFiles::resolve(
+        std::env::var(KEY_FILE_VAR).ok(),
+        std::env::var(VERIFY_KEY_FILE_VAR).ok(),
+        std::env::var(SETTLE_KEY_FILE_VAR).ok(),
+    )?;
+    let facilitator = facilitator.with_key_files(&key_files)?;
 
     // The response-head deadline is process-wide — it bounds the wait for *any* backend's head — so
     // it is read once here, before the registry is built, and applied to every backend in it.
@@ -691,10 +679,13 @@ async fn main() -> anyhow::Result<()> {
     eprintln!("obolus: facilitator (verify/settle) -> {}", RedactedUrl::new(&facilitator_url));
     eprintln!(
         "obolus: facilitator key: {}",
-        if facilitator_has_key {
-            "attached, sent as a bearer token on verify and settle (re-read before each call)"
-        } else {
-            "none"
+        match key_files {
+            KeyFiles::None => "none",
+            KeyFiles::Shared(_) =>
+                "attached, sent as a bearer token on verify and settle (re-read before each call)",
+            KeyFiles::PerEndpoint { .. } =>
+                "attached, a separate file for verify and for settle, each sent as a bearer token \
+                 on its own call (re-read before each call)",
         }
     );
     eprintln!(

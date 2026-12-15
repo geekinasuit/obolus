@@ -54,6 +54,8 @@ const OBOLUS_VARS: &[&str] = &[
     "OBOLUS_ADDR",
     "OBOLUS_FACILITATOR_URL",
     "OBOLUS_FACILITATOR_KEY_FILE",
+    "OBOLUS_FACILITATOR_VERIFY_KEY_FILE",
+    "OBOLUS_FACILITATOR_SETTLE_KEY_FILE",
     "OBOLUS_MAX_TIMEOUT_SECS",
     "OBOLUS_UPSTREAM_URL",
     "OBOLUS_UPSTREAM_HEAD_TIMEOUT_SECS",
@@ -1509,6 +1511,57 @@ fn a_facilitator_key_is_refused_over_plain_http_to_another_host() {
     run.must_have_refused_during_startup();
     run.must_say("would be sent unencrypted");
     run.must_not_say(FACILITATOR_TOKEN);
+}
+
+#[test]
+fn per_call_facilitator_key_files_are_attached_and_never_printed() {
+    let verify = temp_file("obolus-facilitator-key-verify", FACILITATOR_TOKEN);
+    let settle = temp_file("obolus-facilitator-key-settle", FACILITATOR_TOKEN);
+    let run = run(&[
+        ("OBOLUS_FACILITATOR_VERIFY_KEY_FILE", &verify),
+        ("OBOLUS_FACILITATOR_SETTLE_KEY_FILE", &settle),
+    ]);
+    run.must_have_got_past_startup();
+    run.must_say("facilitator key: attached, a separate file for verify and for settle");
+    run.must_not_say(FACILITATOR_TOKEN);
+}
+
+#[test]
+fn facilitator_key_file_combinations_that_leave_a_file_unused_or_a_call_keyless_refuse() {
+    let path = temp_file("obolus-facilitator-key-combo", FACILITATOR_TOKEN);
+    let all_three = run(&[
+        ("OBOLUS_FACILITATOR_KEY_FILE", &path),
+        ("OBOLUS_FACILITATOR_VERIFY_KEY_FILE", &path),
+        ("OBOLUS_FACILITATOR_SETTLE_KEY_FILE", &path),
+    ]);
+    all_three.must_have_refused_during_startup();
+    all_three.must_say("so it would be sent on neither call");
+
+    let verify_only = run(&[("OBOLUS_FACILITATOR_VERIFY_KEY_FILE", &path)]);
+    verify_only.must_have_refused_during_startup();
+    verify_only.must_say("/settle would be sent with no key");
+
+    let blank_override =
+        run(&[("OBOLUS_FACILITATOR_KEY_FILE", &path), ("OBOLUS_FACILITATOR_SETTLE_KEY_FILE", "")]);
+    blank_override.must_have_refused_during_startup();
+    blank_override.must_say("OBOLUS_FACILITATOR_SETTLE_KEY_FILE is set but empty");
+
+    for out in [all_three, verify_only, blank_override] {
+        out.must_not_say(FACILITATOR_TOKEN);
+    }
+}
+
+#[test]
+fn an_unusable_per_call_key_file_is_named_by_its_own_variable() {
+    let good = temp_file("obolus-facilitator-key-good", FACILITATOR_TOKEN);
+    let bad = temp_file("obolus-facilitator-key-bad-settle", "");
+    let run = run(&[
+        ("OBOLUS_FACILITATOR_KEY_FILE", &good),
+        ("OBOLUS_FACILITATOR_SETTLE_KEY_FILE", &bad),
+    ]);
+    run.must_have_refused_during_startup();
+    run.must_say("OBOLUS_FACILITATOR_SETTLE_KEY_FILE: facilitator key file");
+    run.must_say("obolus-facilitator-key-bad-settle");
 }
 
 #[test]

@@ -13,7 +13,6 @@ use std::future::Future;
 // compiled without `cfg(test)`, carries neither the imports nor the fakes that need them.
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(test)]
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,7 +27,7 @@ use hyper_util::rt::TokioExecutor;
 use serde::{Deserialize, Serialize};
 
 use crate::arming::RedactedUrl;
-use crate::facilitator_key::FacilitatorKey;
+use crate::facilitator_key::{FacilitatorKey, FacilitatorKeyError, KeyFiles, NamedKeyFile};
 use crate::tls::{self, HttpsConnector};
 use crate::x402::{PaymentPayload, PaymentRequirements, SettlementReceipt, X402_VERSION};
 
@@ -341,6 +340,18 @@ pub enum DelegatedFacilitatorError {
     KeyOverCleartext(RedactedUrl),
 }
 
+/// A key file named by one of the facilitator key variables could not be attached. Each variant
+/// names the variable, so the operator knows which setting to fix.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum KeyFileError {
+    /// The file itself could not supply a token.
+    #[error("{var}: {source}")]
+    Unusable { var: &'static str, source: FacilitatorKeyError },
+    /// The token would be sent where it must not go.
+    #[error("{var}: {source}")]
+    Refused { var: &'static str, source: DelegatedFacilitatorError },
+}
+
 /// The body both `/verify` and `/settle` take. `paymentPayload` is the client's payment as received
 /// (see [`PaymentPayload`]), so the facilitator judges what the client sent; `paymentRequirements` is
 /// the option it was matched to.
@@ -483,8 +494,11 @@ pub struct DelegatedFacilitator {
     settle_url: String,
     client: Client<HttpsConnector, Full<Bytes>>,
     timeout: Duration,
-    /// Sent as `Authorization` on both calls when the facilitator requires a credential.
-    key: Option<FacilitatorKey>,
+    /// Sent as `Authorization` on `/verify` when the facilitator requires a credential.
+    verify_key: Option<Arc<FacilitatorKey>>,
+    /// Sent as `Authorization` on `/settle`; the same key as `verify_key` when one file serves
+    /// both, so a failed re-read is tracked and logged once.
+    settle_key: Option<Arc<FacilitatorKey>>,
 }
 
 // `Debug` by hand, not derived: the endpoint URLs are kept as the operator wrote them, so they are
@@ -496,7 +510,8 @@ impl std::fmt::Debug for DelegatedFacilitator {
             .field("verify_url", &RedactedUrl::new(&self.verify_url))
             .field("settle_url", &RedactedUrl::new(&self.settle_url))
             .field("timeout", &self.timeout)
-            .field("key", &self.key)
+            .field("verify_key", &self.verify_key)
+            .field("settle_key", &self.settle_key)
             .finish_non_exhaustive()
     }
 }
@@ -536,27 +551,69 @@ impl DelegatedFacilitator {
                 .retry_canceled_requests(false)
                 .build::<_, Full<Bytes>>(connector),
             timeout: DEFAULT_FACILITATOR_TIMEOUT,
-            key: None,
+            verify_key: None,
+            settle_key: None,
         })
     }
 
-    /// Send `key` as the credential on `/verify` and `/settle`. Refuses a plain `http://` base
-    /// whose host is not loopback — see [`DelegatedFacilitatorError::KeyOverCleartext`].
+    /// Send `key` as the credential on both `/verify` and `/settle`. Refuses a plain `http://`
+    /// base whose host is not loopback — see [`DelegatedFacilitatorError::KeyOverCleartext`].
     pub fn with_key(mut self, key: FacilitatorKey) -> Result<Self, DelegatedFacilitatorError> {
-        let uri: Option<Uri> = self.verify_url.parse().ok();
-        let cleartext = uri.as_ref().and_then(Uri::scheme_str).is_some_and(|s| s.eq_ignore_ascii_case("http"));
-        let loopback = uri.as_ref().and_then(Uri::host).is_some_and(is_loopback_host);
-        if cleartext && !loopback {
-            let base = self.verify_url.trim_end_matches("/verify");
-            return Err(DelegatedFacilitatorError::KeyOverCleartext(RedactedUrl::new(base)));
-        }
-        self.key = Some(key);
+        self.refuse_cleartext(&self.verify_url, "/verify")?;
+        self.refuse_cleartext(&self.settle_url, "/settle")?;
+        let key = Arc::new(key);
+        self.verify_key = Some(key.clone());
+        self.settle_key = Some(key);
         Ok(self)
     }
 
-    /// Whether a credential is sent: for the startup line, which says only that.
-    pub fn has_key(&self) -> bool {
-        self.key.is_some()
+    /// Load and attach the key files [`KeyFiles::resolve`] chose, each on the call it was chosen
+    /// for. A per-call key is attached only this way, so a client cannot be built with one call
+    /// keyed and the other not.
+    pub fn with_key_files(self, files: &KeyFiles) -> Result<Self, KeyFileError> {
+        let load = |file: &NamedKeyFile| {
+            FacilitatorKey::load(&file.path)
+                .map_err(|source| KeyFileError::Unusable { var: file.var, source })
+        };
+        let refused = |var| move |source| KeyFileError::Refused { var, source };
+        match files {
+            KeyFiles::None => Ok(self),
+            KeyFiles::Shared(file) => self.with_key(load(file)?).map_err(refused(file.var)),
+            KeyFiles::PerEndpoint { verify, settle } => self
+                .with_verify_key(load(verify)?)
+                .map_err(refused(verify.var))?
+                .with_settle_key(load(settle)?)
+                .map_err(refused(settle.var)),
+        }
+    }
+
+    /// Send `key` on `/verify` only. Refused as [`with_key`](Self::with_key) is.
+    fn with_verify_key(mut self, key: FacilitatorKey) -> Result<Self, DelegatedFacilitatorError> {
+        self.refuse_cleartext(&self.verify_url, "/verify")?;
+        self.verify_key = Some(Arc::new(key));
+        Ok(self)
+    }
+
+    /// Send `key` on `/settle` only. Refused as [`with_key`](Self::with_key) is.
+    fn with_settle_key(mut self, key: FacilitatorKey) -> Result<Self, DelegatedFacilitatorError> {
+        self.refuse_cleartext(&self.settle_url, "/settle")?;
+        self.settle_key = Some(Arc::new(key));
+        Ok(self)
+    }
+
+    /// Refuse to attach a key to `url` when it is plain `http://` to a host that is not this
+    /// machine. `suffix` is the endpoint appended to the base, trimmed so the error names the base
+    /// the operator configured.
+    fn refuse_cleartext(&self, url: &str, suffix: &str) -> Result<(), DelegatedFacilitatorError> {
+        let uri: Option<Uri> = url.parse().ok();
+        let cleartext =
+            uri.as_ref().and_then(Uri::scheme_str).is_some_and(|s| s.eq_ignore_ascii_case("http"));
+        let loopback = uri.as_ref().and_then(Uri::host).is_some_and(is_loopback_host);
+        if cleartext && !loopback {
+            let base = url.trim_end_matches(suffix);
+            return Err(DelegatedFacilitatorError::KeyOverCleartext(RedactedUrl::new(base)));
+        }
+        Ok(())
     }
 
     /// Override the per-call timeout. Tests use it to exercise the timeout path without waiting the
@@ -576,6 +633,7 @@ impl DelegatedFacilitator {
         &self,
         url: &str,
         endpoint: &str,
+        key: Option<&FacilitatorKey>,
         payment: &PaymentPayload,
         requirements: &PaymentRequirements,
     ) -> Result<(StatusCode, Bytes), FacilitatorError> {
@@ -597,7 +655,7 @@ impl DelegatedFacilitator {
         // cap does not help — an untimed slow dribble stays under it.
         let round_trip = async {
             let mut builder = Request::post(url).header(CONTENT_TYPE, "application/json");
-            if let Some(key) = &self.key {
+            if let Some(key) = key {
                 // `http::Error`'s `Display` names no header value, so the error below cannot
                 // echo it.
                 builder = builder.header(AUTHORIZATION, key.header().await);
@@ -640,8 +698,9 @@ impl Facilitator for DelegatedFacilitator {
         payment: &PaymentPayload,
         requirements: &PaymentRequirements,
     ) -> Result<(), FacilitatorError> {
+        let key = self.verify_key.as_deref();
         let (status, bytes) =
-            self.round_trip(&self.verify_url, "verify", payment, requirements).await?;
+            self.round_trip(&self.verify_url, "verify", key, payment, requirements).await?;
         // Only a 2xx or 4xx is an authoritative verdict: the facilitator evaluated the payment
         // (accepted it, or refused it — whose fault the refusal is comes from its reason). A 5xx — or a 1xx/3xx — means it
         // failed before reaching a verdict, so we do not read a verdict out of its body: trusting one
@@ -685,8 +744,9 @@ impl Facilitator for DelegatedFacilitator {
         payment: &PaymentPayload,
         requirements: &PaymentRequirements,
     ) -> Result<SettlementReceipt, FacilitatorError> {
+        let key = self.settle_key.as_deref();
         let (status, bytes) =
-            self.round_trip(&self.settle_url, "settle", payment, requirements).await?;
+            self.round_trip(&self.settle_url, "settle", key, payment, requirements).await?;
         // As in verify: only a 2xx or 4xx carries an authoritative verdict. A 5xx (or 1xx/3xx) is a
         // facilitator failure, not a settlement outcome — a `success` field on that path is noise. A
         // 5xx `success:true` must NOT build a receipt (we would serve a paid answer for a settlement
@@ -1080,7 +1140,6 @@ mod delegated_tests {
             serve_seeing_authorization(Canned::ok(SPEC_VERIFY_SUCCESS), Canned::ok(SPEC_SETTLE_SUCCESS))
                 .await;
         let facilitator = DelegatedFacilitator::new(base).unwrap();
-        assert!(!facilitator.has_key());
         facilitator.verify(&payment(), &requirements()).await.unwrap();
         facilitator.settle(&payment(), &requirements()).await.unwrap();
         assert_eq!(*seen.lock().unwrap(), [("verify", None), ("settle", None)]);
@@ -1092,11 +1151,125 @@ mod delegated_tests {
             serve_seeing_authorization(Canned::ok(SPEC_VERIFY_SUCCESS), Canned::ok(SPEC_SETTLE_SUCCESS))
                 .await;
         let facilitator = keyed(base, "both-calls");
-        assert!(facilitator.has_key());
         facilitator.verify(&payment(), &requirements()).await.unwrap();
         facilitator.settle(&payment(), &requirements()).await.unwrap();
         let bearer = Some(format!("Bearer {TOKEN}"));
         assert_eq!(*seen.lock().unwrap(), [("verify", bearer.clone()), ("settle", bearer)]);
+    }
+
+    #[test]
+    fn a_shared_key_is_one_key_on_both_calls() {
+        // One instance, so a failed re-read is tracked and logged once rather than per call.
+        let facilitator = keyed("https://facilitator.example/f".into(), "one-instance");
+        let (verify, settle) = (facilitator.verify_key.unwrap(), facilitator.settle_key.unwrap());
+        assert!(Arc::ptr_eq(&verify, &settle));
+    }
+
+    #[tokio::test]
+    async fn each_per_call_key_reaches_only_its_own_call() {
+        let (base, seen) =
+            serve_seeing_authorization(Canned::ok(SPEC_VERIFY_SUCCESS), Canned::ok(SPEC_SETTLE_SUCCESS))
+                .await;
+        let verify_key = FacilitatorKey::load(key_file("verify-only", b"verify-token-not-real")).unwrap();
+        let settle_key = FacilitatorKey::load(key_file("settle-only", b"settle-token-not-real")).unwrap();
+        let facilitator = DelegatedFacilitator::new(base)
+            .unwrap()
+            .with_verify_key(verify_key)
+            .unwrap()
+            .with_settle_key(settle_key)
+            .unwrap();
+        facilitator.verify(&payment(), &requirements()).await.unwrap();
+        facilitator.settle(&payment(), &requirements()).await.unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                ("verify", Some("Bearer verify-token-not-real".to_string())),
+                ("settle", Some("Bearer settle-token-not-real".to_string())),
+            ]
+        );
+    }
+
+    /// The key files the three variables would choose, for files holding these tokens (or `None`
+    /// for a variable left unset). `tag` keeps one test's files apart from another's, since tests
+    /// run in parallel.
+    fn chosen(
+        tag: &str,
+        shared: Option<&[u8]>,
+        verify: Option<&[u8]>,
+        settle: Option<&[u8]>,
+    ) -> KeyFiles {
+        let path = |side: &str, token: Option<&[u8]>| {
+            token.map(|t| key_file(&format!("{tag}-{side}"), t).to_string_lossy().into_owned())
+        };
+        KeyFiles::resolve(path("shared", shared), path("verify", verify), path("settle", settle))
+            .unwrap()
+    }
+
+    /// What each call carried, for a client built from `files` against the mock.
+    async fn sent_with(files: KeyFiles) -> Vec<(&'static str, Option<String>)> {
+        let (base, seen) =
+            serve_seeing_authorization(Canned::ok(SPEC_VERIFY_SUCCESS), Canned::ok(SPEC_SETTLE_SUCCESS))
+                .await;
+        let facilitator = DelegatedFacilitator::new(base).unwrap().with_key_files(&files).unwrap();
+        facilitator.verify(&payment(), &requirements()).await.unwrap();
+        facilitator.settle(&payment(), &requirements()).await.unwrap();
+        let sent = seen.lock().unwrap().clone();
+        sent
+    }
+
+    #[tokio::test]
+    async fn the_chosen_key_files_each_reach_their_own_call() {
+        let bearer = |t: &str| Some(format!("Bearer {t}"));
+        let none = chosen("route-none", None, None, None);
+        assert_eq!(sent_with(none).await, [("verify", None), ("settle", None)]);
+        assert_eq!(
+            sent_with(chosen("route-shared", Some(b"shared-tok"), None, None)).await,
+            [("verify", bearer("shared-tok")), ("settle", bearer("shared-tok"))]
+        );
+        assert_eq!(
+            sent_with(chosen("route-both", None, Some(b"verify-tok"), Some(b"settle-tok"))).await,
+            [("verify", bearer("verify-tok")), ("settle", bearer("settle-tok"))]
+        );
+        assert_eq!(
+            sent_with(chosen("route-verify", Some(b"shared-tok"), Some(b"verify-tok"), None)).await,
+            [("verify", bearer("verify-tok")), ("settle", bearer("shared-tok"))]
+        );
+        assert_eq!(
+            sent_with(chosen("route-settle", Some(b"shared-tok"), None, Some(b"settle-tok"))).await,
+            [("verify", bearer("shared-tok")), ("settle", bearer("settle-tok"))]
+        );
+    }
+
+    #[test]
+    fn a_key_file_error_names_the_variable_that_chose_the_file() {
+        use crate::facilitator_key::{KEY_FILE_VAR, VERIFY_KEY_FILE_VAR};
+        // An unusable verify override is named as the override.
+        let unusable = chosen("named-unusable", Some(b"shared-tok"), Some(b""), None);
+        let err = DelegatedFacilitator::new("https://facilitator.example/f")
+            .unwrap()
+            .with_key_files(&unusable)
+            .unwrap_err();
+        assert!(matches!(err, KeyFileError::Unusable { var: VERIFY_KEY_FILE_VAR, .. }), "{err:?}");
+        // The shared file standing in on /verify is refused as the shared variable.
+        let cleartext = chosen("named-cleartext", Some(b"shared-tok"), None, Some(b"settle-tok"));
+        let err = DelegatedFacilitator::new("http://facilitator.example/f")
+            .unwrap()
+            .with_key_files(&cleartext)
+            .unwrap_err();
+        assert!(matches!(err, KeyFileError::Refused { var: KEY_FILE_VAR, .. }), "{err:?}");
+        assert!(err.to_string().starts_with(KEY_FILE_VAR), "{err}");
+    }
+
+    #[test]
+    fn a_per_call_key_is_refused_over_plain_http_to_another_host() {
+        let base = "http://facilitator.example/f";
+        let key = || FacilitatorKey::load(key_file("cleartext-per-call", TOKEN.as_bytes())).unwrap();
+        let verify = DelegatedFacilitator::new(base).unwrap().with_verify_key(key()).unwrap_err();
+        let settle = DelegatedFacilitator::new(base).unwrap().with_settle_key(key()).unwrap_err();
+        for err in [verify, settle] {
+            assert!(matches!(err, DelegatedFacilitatorError::KeyOverCleartext(_)), "{err:?}");
+            assert!(err.to_string().contains("facilitator.example/f"), "names the base: {err}");
+        }
     }
 
     #[tokio::test]
@@ -1161,6 +1334,21 @@ mod delegated_tests {
             assert!(!detail.contains(TOKEN), "{detail}");
             assert!(!format!("{err:?}").contains(TOKEN), "{err:?}");
         }
+    }
+
+    #[test]
+    fn per_call_keys_are_in_no_debug_output() {
+        let verify_key = FacilitatorKey::load(key_file("debug-verify", b"verify-token-not-real")).unwrap();
+        let settle_key = FacilitatorKey::load(key_file("debug-settle", b"settle-token-not-real")).unwrap();
+        let facilitator = DelegatedFacilitator::new("https://facilitator.example/f")
+            .unwrap()
+            .with_verify_key(verify_key)
+            .unwrap()
+            .with_settle_key(settle_key)
+            .unwrap();
+        let shown = format!("{facilitator:?}");
+        assert!(shown.contains("debug-verify") && shown.contains("debug-settle"), "{shown}");
+        assert!(!shown.contains("token-not-real"), "{shown}");
     }
 
     // --- https ------------------------------------------------------------------------------------
