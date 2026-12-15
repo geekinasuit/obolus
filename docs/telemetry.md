@@ -228,6 +228,13 @@ Every key is always present on a request line, `null` where it does not apply, s
 a fixed set of keys. Every amount is a decimal string of atomic units, the same shape as x402's
 `amount`, because an amount can exceed what a JSON number holds exactly.
 
+A string can carry text the client chose, such as `model`. Characters that would change how a line
+looks in a terminal or log viewer are written as JSON escapes rather than raw: control
+characters (C0, DEL, C1), the line and paragraph separators U+2028 and U+2029, and the
+bidirectional formatting characters, such as U+202E. A JSON reader decodes them back to the same
+characters, so nothing is lost. Other non-ASCII text is written as it is. The test
+`no_string_field_carries_a_raw_character_that_rewrites_a_line` pins this.
+
 ### Dropped lines
 
 ```json
