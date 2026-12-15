@@ -41,10 +41,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::http::HeaderValue;
 use serde::Deserialize;
 
 use crate::arming::{legible, RedactedUrl};
+use crate::bearer_key::{bearer_token, KeyDefect};
 use crate::operator_text::EscapedProse;
 use crate::upstream::{OllamaUpstream, Upstream};
 use crate::x402::parse_atomic_amount;
@@ -439,8 +439,8 @@ pub enum BackendError {
     KeyFileUnreadable { id: String, file: String, detail: String },
 
     /// The referenced `keyFile` is present but empty (or whitespace-only) — it reached the process
-    /// carrying no token. The usual causes are an unexpanded `${VAR}` written to it or a truncated
-    /// mount.
+    /// carrying no token. The usual causes are a variable that expanded to nothing when the file
+    /// was written, or a truncated mount.
     #[error("backend {id:?}: keyFile {file:?} is empty; it must hold the bearer token sent to the origin")]
     EmptyKeyFile { id: String, file: String },
 
@@ -894,9 +894,9 @@ where
     })
 }
 
-/// Read a key file and return the bearer token it holds, validated as a real HTTP header value.
-/// The trailing newline a key file almost always carries is trimmed; a token is not expected to
-/// have significant leading/trailing whitespace.
+/// Read a key file and return the bearer token it holds, validated as the header value
+/// `OllamaUpstream::forward` builds (see [`bearer_token`]), so an unsendable token is a boot
+/// refusal here rather than a per-request error there.
 fn resolve_key<R>(id: &str, path: &str, read_key: &R) -> Result<String, BackendError>
 where
     R: Fn(&str) -> std::io::Result<Vec<u8>>,
@@ -906,18 +906,12 @@ where
         file: path.to_string(),
         detail: e.to_string(),
     })?;
-    let text = std::str::from_utf8(&bytes)
-        .map_err(|_| BackendError::KeyNotText { id: id.to_string(), file: path.to_string() })?;
-    let token = text.trim().to_string();
-    if token.is_empty() {
-        return Err(BackendError::EmptyKeyFile { id: id.to_string(), file: path.to_string() });
-    }
-    // Validate exactly what `OllamaUpstream::forward` will build, so an unsendable token is a boot
-    // refusal here rather than a per-request error there.
-    if HeaderValue::from_str(&format!("Bearer {token}")).is_err() {
-        return Err(BackendError::KeyNotHeaderSafe { id: id.to_string(), file: path.to_string() });
-    }
-    Ok(token)
+    let (id, file) = (id.to_string(), path.to_string());
+    bearer_token(&bytes).map_err(|defect| match defect {
+        KeyDefect::NotText => BackendError::KeyNotText { id, file },
+        KeyDefect::Empty => BackendError::EmptyKeyFile { id, file },
+        KeyDefect::NotHeaderSafe => BackendError::KeyNotHeaderSafe { id, file },
+    })
 }
 
 #[cfg(test)]
@@ -1231,6 +1225,13 @@ mod tests {
         let raw = r#"[{"id":"g","kind":"openai-compat","baseUrl":"http://h","keyFile":"/k"}]"#;
         let err = load_backends(raw, T, key_bytes(b"   \n")).unwrap_err();
         assert!(matches!(&err, BackendError::EmptyKeyFile { .. }), "got {err:?}");
+    }
+
+    #[test]
+    fn a_key_that_is_not_utf8_is_rejected_as_not_text() {
+        let raw = r#"[{"id":"g","kind":"openai-compat","baseUrl":"http://h","keyFile":"/k"}]"#;
+        let err = load_backends(raw, T, key_bytes(b"sk-\xff")).unwrap_err();
+        assert!(matches!(&err, BackendError::KeyNotText { .. }), "got {err:?}");
     }
 
     #[test]
