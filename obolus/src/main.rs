@@ -31,7 +31,7 @@ use obolus::arming::{
 };
 use obolus::config::{
     parse_accepts, parse_extra, refuse_non_utf8_vars, require_backend_costs, require_backend_rates,
-    select_max_output_tokens,
+    select_description, select_max_output_tokens,
     select_model_rates, select_pricing,
     select_promo, select_telemetry, superseded_single_chain_vars, validated_option, EntryDefect, EntryField,
     PricingChoice, SharedOffer, TelemetryChoice, EXTRA_VAR,
@@ -277,7 +277,7 @@ async fn main() -> anyhow::Result<()> {
     // or a wildcard bind.
     let shared = SharedOffer {
         resource: env_or("OBOLUS_RESOURCE", &format!("http://{addr}/v1/chat/completions")),
-        description: env_or("OBOLUS_DESCRIPTION", "One inference request"),
+        description: select_description(|key| std::env::var(key).ok(), "One inference request")?,
         max_timeout_seconds,
     };
 

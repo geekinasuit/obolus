@@ -60,6 +60,7 @@ const OBOLUS_VARS: &[&str] = &[
     "OBOLUS_BACKENDS_FILE",
     "OBOLUS_RESOURCE",
     "OBOLUS_DESCRIPTION",
+    "OBOLUS_OMIT_DESCRIPTION",
     "OBOLUS_ACCEPTS",
     "OBOLUS_NETWORK",
     "OBOLUS_PRICE",
@@ -2216,6 +2217,43 @@ fn an_unset_payment_window_advertises_five_minutes() {
     let response = post_unpaid(&live.addr);
     assert!(response.starts_with("HTTP/1.1 402"), "expected a challenge; got:\n{response}");
     assert!(response.contains(r#""maxTimeoutSeconds":300"#), "{response}");
+}
+
+// ---- the challenge description (#115) ----
+
+#[test]
+fn the_challenge_carries_the_default_description_unless_told_to_omit_it() {
+    // Read off real challenges, since the wire is what a client parses. The default is the
+    // positive control: without it, the omitted case would pass on a binary that never sends one.
+    let default = serve_live(&[]);
+    let response = post_unpaid(&default.addr);
+    assert!(response.starts_with("HTTP/1.1 402"), "expected a challenge; got:\n{response}");
+    assert!(response.contains(r#""description":"One inference request""#), "{response}");
+
+    let omitted = serve_live(&[("OBOLUS_OMIT_DESCRIPTION", "1")]);
+    let response = post_unpaid(&omitted.addr);
+    assert!(response.starts_with("HTTP/1.1 402"), "expected a challenge; got:\n{response}");
+    assert!(response.contains(r#""resource":{"url":"#), "{response}");
+    assert!(!response.contains(r#""description""#), "{response}");
+}
+
+#[test]
+fn an_empty_description_refuses_and_names_the_omit_flag() {
+    let run = run(&[("OBOLUS_DESCRIPTION", "")]);
+    run.must_say("OBOLUS_DESCRIPTION is set but empty");
+    run.must_say("OBOLUS_OMIT_DESCRIPTION=1");
+    run.must_have_refused_during_startup();
+}
+
+#[test]
+fn the_omit_flag_alongside_a_description_or_with_another_value_refuses() {
+    let both = run(&[("OBOLUS_OMIT_DESCRIPTION", "1"), ("OBOLUS_DESCRIPTION", "GPU minute")]);
+    both.must_say("OBOLUS_DESCRIPTION and OBOLUS_OMIT_DESCRIPTION are both set");
+    both.must_have_refused_during_startup();
+
+    let junk = run(&[("OBOLUS_OMIT_DESCRIPTION", "true")]);
+    junk.must_say("the only value it takes is 1");
+    junk.must_have_refused_during_startup();
 }
 
 #[test]
