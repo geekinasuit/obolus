@@ -28,6 +28,7 @@ pub mod backends;
 mod bearer_key;
 pub mod config;
 pub mod facilitator;
+pub mod facilitator_key;
 pub mod gateway;
 pub mod operator_text;
 pub mod pricing;
