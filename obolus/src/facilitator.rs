@@ -18,13 +18,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
-use axum::http::{header::CONTENT_TYPE, Request, StatusCode};
+use axum::http::{
+    header::{AUTHORIZATION, CONTENT_TYPE},
+    Request, StatusCode, Uri,
+};
 use http_body_util::Full;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use serde::{Deserialize, Serialize};
 
 use crate::arming::RedactedUrl;
+use crate::facilitator_key::FacilitatorKey;
 use crate::tls::{self, HttpsConnector};
 use crate::x402::{PaymentPayload, PaymentRequirements, SettlementReceipt, X402_VERSION};
 
@@ -326,6 +330,15 @@ pub enum DelegatedFacilitatorError {
     /// key.
     #[error("facilitator base URL {0} is not an https:// or http:// endpoint")]
     NotAnHttpBase(RedactedUrl),
+
+    /// A key was given for a plain `http://` facilitator that is not on this machine, which would
+    /// send the key across the network unencrypted. Loopback is allowed: a local facilitator, or a
+    /// proxy on this host that adds TLS.
+    #[error(
+        "facilitator base URL {0} is plain http:// to another host, so a facilitator key would be \
+         sent unencrypted; use https://, or a facilitator on this machine"
+    )]
+    KeyOverCleartext(RedactedUrl),
 }
 
 /// The body both `/verify` and `/settle` take. `paymentPayload` is the client's payment as received
@@ -470,16 +483,20 @@ pub struct DelegatedFacilitator {
     settle_url: String,
     client: Client<HttpsConnector, Full<Bytes>>,
     timeout: Duration,
+    /// Sent as `Authorization` on both calls when the facilitator requires a credential.
+    key: Option<FacilitatorKey>,
 }
 
 // `Debug` by hand, not derived: the endpoint URLs are kept as the operator wrote them, so they are
-// shown redacted here rather than printed whole by whoever formats this.
+// shown redacted here rather than printed whole by whoever formats this; the key's own `Debug`
+// shows only its file.
 impl std::fmt::Debug for DelegatedFacilitator {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DelegatedFacilitator")
             .field("verify_url", &RedactedUrl::new(&self.verify_url))
             .field("settle_url", &RedactedUrl::new(&self.settle_url))
             .field("timeout", &self.timeout)
+            .field("key", &self.key)
             .finish_non_exhaustive()
     }
 }
@@ -519,7 +536,27 @@ impl DelegatedFacilitator {
                 .retry_canceled_requests(false)
                 .build::<_, Full<Bytes>>(connector),
             timeout: DEFAULT_FACILITATOR_TIMEOUT,
+            key: None,
         })
+    }
+
+    /// Send `key` as the credential on `/verify` and `/settle`. Refuses a plain `http://` base
+    /// whose host is not loopback — see [`DelegatedFacilitatorError::KeyOverCleartext`].
+    pub fn with_key(mut self, key: FacilitatorKey) -> Result<Self, DelegatedFacilitatorError> {
+        let uri: Option<Uri> = self.verify_url.parse().ok();
+        let cleartext = uri.as_ref().and_then(Uri::scheme_str).is_some_and(|s| s.eq_ignore_ascii_case("http"));
+        let loopback = uri.as_ref().and_then(Uri::host).is_some_and(is_loopback_host);
+        if cleartext && !loopback {
+            let base = self.verify_url.trim_end_matches("/verify");
+            return Err(DelegatedFacilitatorError::KeyOverCleartext(RedactedUrl::new(base)));
+        }
+        self.key = Some(key);
+        Ok(self)
+    }
+
+    /// Whether a credential is sent: for the startup line, which says only that.
+    pub fn has_key(&self) -> bool {
+        self.key.is_some()
     }
 
     /// Override the per-call timeout. Tests use it to exercise the timeout path without waiting the
@@ -552,22 +589,24 @@ impl DelegatedFacilitator {
                 "could not encode facilitator /{endpoint} request: {e}"
             ))
         })?;
-        let request = Request::post(url)
-            .header(CONTENT_TYPE, "application/json")
-            .body(Full::new(Bytes::from(body)))
-            .map_err(|e| {
+        // One deadline over the WHOLE round-trip — the key file's re-read, the request AND the body
+        // read. Wrapping only `client.request` would bound the wait for the response *head* but
+        // leave the body read unbounded, so a facilitator that sends headers and then stalls the
+        // body would wedge a settle forever (an indeterminate "may have charged" hang, and a trivial
+        // DoS lever for a hostile facilitator or anyone on a plain-http channel to one). The 64KB
+        // cap does not help — an untimed slow dribble stays under it.
+        let round_trip = async {
+            let mut builder = Request::post(url).header(CONTENT_TYPE, "application/json");
+            if let Some(key) = &self.key {
+                // `http::Error`'s `Display` names no header value, so the error below cannot
+                // echo it.
+                builder = builder.header(AUTHORIZATION, key.header().await);
+            }
+            let request = builder.body(Full::new(Bytes::from(body))).map_err(|e| {
                 FacilitatorError::Unavailable(format!(
                     "could not build facilitator /{endpoint} request: {e}"
                 ))
             })?;
-
-        // One deadline over the WHOLE round-trip — the request AND the body read. Wrapping only
-        // `client.request` would bound the wait for the response *head* but leave the body read
-        // unbounded, so a facilitator that sends headers and then stalls the body would wedge a
-        // settle forever (an indeterminate "may have charged" hang, and a trivial DoS lever for a
-        // hostile facilitator or anyone on a plain-http channel to one). The 64KB cap does not help
-        // — an untimed slow dribble stays under it.
-        let round_trip = async {
             let response = self.client.request(request).await.map_err(|e| {
                 FacilitatorError::Unavailable(format!(
                     "could not reach facilitator /{endpoint}: {}",
@@ -741,6 +780,14 @@ impl Facilitator for DelegatedFacilitator {
     }
 }
 
+/// Whether a URL's host names this machine: `localhost`, or a loopback address in either family
+/// (an IPv6 host arrives bracketed).
+fn is_loopback_host(host: &str) -> bool {
+    let bare = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    host.eq_ignore_ascii_case("localhost")
+        || bare.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 /// Normalize an optional wire string, treating `""` as absent — the facilitator uses the empty
 /// string, not omission, for "no payer" and "no transaction broadcast".
 fn non_empty(value: Option<String>) -> Option<String> {
@@ -830,6 +877,7 @@ mod delegated_tests {
     use std::sync::Mutex;
 
     use axum::extract::State;
+    use axum::http::HeaderMap;
     use axum::response::Response;
     use axum::routing::post;
     use axum::Router;
@@ -915,20 +963,44 @@ mod delegated_tests {
         }
     }
 
+    /// Each call's endpoint and the `Authorization` header it carried, if any.
+    type Authorizations = Arc<Mutex<Vec<(&'static str, Option<String>)>>>;
+
     #[derive(Clone)]
     struct MockState {
         verify: Arc<Canned>,
         settle: Arc<Canned>,
         captured: Arc<Mutex<Vec<(&'static str, Value)>>>,
+        authorizations: Authorizations,
     }
 
-    async fn verify_handler(State(state): State<MockState>, body: Bytes) -> (StatusCode, String) {
-        state.captured.lock().unwrap().push(("verify", serde_json::from_slice(&body).unwrap_or(Value::Null)));
+    impl MockState {
+        fn record(&self, endpoint: &'static str, headers: &HeaderMap, body: &Bytes) {
+            self.captured
+                .lock()
+                .unwrap()
+                .push((endpoint, serde_json::from_slice(body).unwrap_or(Value::Null)));
+            let authorization =
+                headers.get(AUTHORIZATION).map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned());
+            self.authorizations.lock().unwrap().push((endpoint, authorization));
+        }
+    }
+
+    async fn verify_handler(
+        State(state): State<MockState>,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> (StatusCode, String) {
+        state.record("verify", &headers, &body);
         reply(&state.verify).await
     }
 
-    async fn settle_handler(State(state): State<MockState>, body: Bytes) -> (StatusCode, String) {
-        state.captured.lock().unwrap().push(("settle", serde_json::from_slice(&body).unwrap_or(Value::Null)));
+    async fn settle_handler(
+        State(state): State<MockState>,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> (StatusCode, String) {
+        state.record("settle", &headers, &body);
         reply(&state.settle).await
     }
 
@@ -958,17 +1030,137 @@ mod delegated_tests {
     /// The mock facilitator's routes and its capture log, to be served over plain HTTP by
     /// [`serve`] or over TLS by [`serve_tls`].
     fn mock_app(verify: Canned, settle: Canned) -> (Router, Arc<Mutex<Vec<(&'static str, Value)>>>) {
+        let (app, captured, _) = mock_app_seeing_authorization(verify, settle);
+        (app, captured)
+    }
+
+    /// [`mock_app`], also handing back the log of `Authorization` headers.
+    fn mock_app_seeing_authorization(
+        verify: Canned,
+        settle: Canned,
+    ) -> (Router, Arc<Mutex<Vec<(&'static str, Value)>>>, Authorizations) {
         let captured = Arc::new(Mutex::new(Vec::new()));
+        let authorizations = Authorizations::default();
         let state = MockState {
             verify: Arc::new(verify),
             settle: Arc::new(settle),
             captured: captured.clone(),
+            authorizations: authorizations.clone(),
         };
         let app = Router::new()
             .route("/facilitator/verify", post(verify_handler))
             .route("/facilitator/settle", post(settle_handler))
             .with_state(state);
-        (app, captured)
+        (app, captured, authorizations)
+    }
+
+    /// Serve the mock over plain HTTP on loopback and return the base and the `Authorization` log.
+    async fn serve_seeing_authorization(verify: Canned, settle: Canned) -> (String, Authorizations) {
+        let (app, _, authorizations) = mock_app_seeing_authorization(verify, settle);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}/facilitator"), authorizations)
+    }
+
+    // --- facilitator key ----------------------------------------------------------------------
+
+    use crate::facilitator_key::tests::{key_file, TOKEN};
+
+    fn keyed(base: String, name: &str) -> DelegatedFacilitator {
+        let key = FacilitatorKey::load(key_file(name, TOKEN.as_bytes())).unwrap();
+        DelegatedFacilitator::new(base).unwrap().with_key(key).unwrap()
+    }
+
+    #[tokio::test]
+    async fn without_a_key_no_authorization_is_sent() {
+        let (base, seen) =
+            serve_seeing_authorization(Canned::ok(SPEC_VERIFY_SUCCESS), Canned::ok(SPEC_SETTLE_SUCCESS))
+                .await;
+        let facilitator = DelegatedFacilitator::new(base).unwrap();
+        assert!(!facilitator.has_key());
+        facilitator.verify(&payment(), &requirements()).await.unwrap();
+        facilitator.settle(&payment(), &requirements()).await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), [("verify", None), ("settle", None)]);
+    }
+
+    #[tokio::test]
+    async fn the_key_reaches_both_verify_and_settle() {
+        let (base, seen) =
+            serve_seeing_authorization(Canned::ok(SPEC_VERIFY_SUCCESS), Canned::ok(SPEC_SETTLE_SUCCESS))
+                .await;
+        let facilitator = keyed(base, "both-calls");
+        assert!(facilitator.has_key());
+        facilitator.verify(&payment(), &requirements()).await.unwrap();
+        facilitator.settle(&payment(), &requirements()).await.unwrap();
+        let bearer = Some(format!("Bearer {TOKEN}"));
+        assert_eq!(*seen.lock().unwrap(), [("verify", bearer.clone()), ("settle", bearer)]);
+    }
+
+    #[tokio::test]
+    async fn the_key_reaches_an_https_facilitator_on_another_host_name() {
+        let ca = TestCa::new();
+        let (app, _, seen) =
+            mock_app_seeing_authorization(Canned::ok(SPEC_VERIFY_SUCCESS), unused());
+        let origin = tls::test_support::serve_tls(&ca, &["localhost"], "localhost", app).await;
+        let key = FacilitatorKey::load(key_file("https", TOKEN.as_bytes())).unwrap();
+        let facilitator =
+            DelegatedFacilitator::with_connector(format!("{origin}/facilitator"), ca.connector())
+                .unwrap()
+                .with_key(key)
+                .unwrap();
+        facilitator.verify(&payment(), &requirements()).await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), [("verify", Some(format!("Bearer {TOKEN}")))]);
+    }
+
+    #[test]
+    fn a_key_is_refused_over_plain_http_to_another_host() {
+        for base in ["http://facilitator.example/f", "HTTP://10.0.0.5:8402/f", "http://[2001:db8::1]/f"] {
+            let key = FacilitatorKey::load(key_file("cleartext", TOKEN.as_bytes())).unwrap();
+            let err = DelegatedFacilitator::new(base).unwrap().with_key(key).unwrap_err();
+            assert!(matches!(err, DelegatedFacilitatorError::KeyOverCleartext(_)), "{base}: {err:?}");
+            assert!(!err.to_string().contains(TOKEN), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_key_is_allowed_over_https_and_to_loopback() {
+        for base in [
+            "https://facilitator.example/f",
+            "http://127.0.0.1:8402/f",
+            "http://127.9.9.9/f",
+            "http://localhost:8402/f",
+            "http://LOCALHOST/f",
+            "http://[::1]:8402/f",
+        ] {
+            let key = FacilitatorKey::load(key_file("allowed", TOKEN.as_bytes())).unwrap();
+            assert!(DelegatedFacilitator::new(base).unwrap().with_key(key).is_ok(), "{base}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_key_is_in_no_debug_output_or_failure_detail() {
+        // A facilitator that fails every way the client reports: a 5xx on verify, a timeout on
+        // settle. Neither detail, nor the client's Debug, may carry the token.
+        let (base, _) = serve_seeing_authorization(
+            Canned::status(StatusCode::INTERNAL_SERVER_ERROR, "{}"),
+            Canned::hanging(Duration::from_secs(5)),
+        )
+        .await;
+        let facilitator = keyed(base, "no-leak").with_timeout(Duration::from_millis(200));
+        let shown = format!("{facilitator:?}");
+        assert!(shown.contains("no-leak"), "Debug names the key file: {shown}");
+        assert!(!shown.contains(TOKEN), "{shown}");
+
+        let verify = facilitator.verify(&payment(), &requirements()).await.unwrap_err();
+        let settle = facilitator.settle(&payment(), &requirements()).await.unwrap_err();
+        for err in [verify, settle] {
+            let FacilitatorError::Unavailable(detail) = &err else { panic!("got {err:?}") };
+            assert!(!detail.contains(TOKEN), "{detail}");
+            assert!(!format!("{err:?}").contains(TOKEN), "{err:?}");
+        }
     }
 
     // --- https ------------------------------------------------------------------------------------

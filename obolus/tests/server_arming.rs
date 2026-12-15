@@ -53,6 +53,7 @@ const OBOLUS_PREFIX: &str = "OBOLUS_";
 const OBOLUS_VARS: &[&str] = &[
     "OBOLUS_ADDR",
     "OBOLUS_FACILITATOR_URL",
+    "OBOLUS_FACILITATOR_KEY_FILE",
     "OBOLUS_MAX_TIMEOUT_SECS",
     "OBOLUS_UPSTREAM_URL",
     "OBOLUS_UPSTREAM_HEAD_TIMEOUT_SECS",
@@ -1461,6 +1462,53 @@ fn the_startup_lines_do_not_print_a_credential_in_a_url() {
     run.must_not_say("s3cret");
     run.must_say(r#""http://127.0.0.1:9/facilitator" (userinfo, query not shown)"#);
     run.must_say(r#""http://127.0.0.1:11434" (userinfo, query not shown)"#);
+}
+
+/// A token distinctive enough that finding it anywhere in the output is a leak.
+const FACILITATOR_TOKEN: &str = "s3cret-facilitator-token-not-real";
+
+#[test]
+fn a_facilitator_key_file_is_attached_and_never_printed() {
+    let path = temp_file("obolus-facilitator-key-attached", &format!("{FACILITATOR_TOKEN}\n"));
+    let run = run(&[("OBOLUS_FACILITATOR_KEY_FILE", &path)]);
+
+    run.must_have_got_past_startup();
+    run.must_say("facilitator key: attached, sent as a bearer token on verify and settle");
+    run.must_not_say(FACILITATOR_TOKEN);
+}
+
+#[test]
+fn without_a_facilitator_key_file_the_startup_line_says_none() {
+    let run = run(&[]);
+    run.must_have_got_past_startup();
+    run.must_say("facilitator key: none");
+}
+
+#[test]
+fn an_unusable_facilitator_key_file_refuses_without_printing_it() {
+    // A control character inside the token: read, refused by name, never echoed.
+    let bad = temp_file("obolus-facilitator-key-bad", &format!("{FACILITATOR_TOKEN}\nsecond"));
+    let unusable = run(&[("OBOLUS_FACILITATOR_KEY_FILE", &bad)]);
+    unusable.must_have_refused_during_startup();
+    unusable.must_say("OBOLUS_FACILITATOR_KEY_FILE: facilitator key file");
+    unusable.must_say("obolus-facilitator-key-bad");
+    unusable.must_not_say(FACILITATOR_TOKEN);
+
+    let empty = run(&[("OBOLUS_FACILITATOR_KEY_FILE", " ")]);
+    empty.must_have_refused_during_startup();
+    empty.must_say("OBOLUS_FACILITATOR_KEY_FILE is set but empty");
+}
+
+#[test]
+fn a_facilitator_key_is_refused_over_plain_http_to_another_host() {
+    let path = temp_file("obolus-facilitator-key-cleartext", FACILITATOR_TOKEN);
+    let run = run(&[
+        ("OBOLUS_FACILITATOR_URL", "http://facilitator.example/facilitator"),
+        ("OBOLUS_FACILITATOR_KEY_FILE", &path),
+    ]);
+    run.must_have_refused_during_startup();
+    run.must_say("would be sent unencrypted");
+    run.must_not_say(FACILITATOR_TOKEN);
 }
 
 #[test]

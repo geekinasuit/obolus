@@ -38,6 +38,7 @@ use obolus::config::{
 };
 use obolus::backends::{load_backends, Backends};
 use obolus::facilitator::DelegatedFacilitator;
+use obolus::facilitator_key::FacilitatorKey;
 use obolus::gateway::{router, Access, Gateway, SETTLE_RESERVE_SECS};
 use obolus::pricing::{CostPlus, PriceDeterminer, Promotional, StaticPrice, TokenPrice};
 use obolus::telemetry::LineSink;
@@ -45,6 +46,9 @@ use obolus::x402::PaymentRequirements;
 
 /// Deliberately not 8402, which x402 client-side tooling tends to bind.
 const DEFAULT_ADDR: &str = "127.0.0.1:8403";
+
+/// Names the file holding the facilitator's bearer token, when it requires one.
+const FACILITATOR_KEY_FILE_VAR: &str = "OBOLUS_FACILITATOR_KEY_FILE";
 
 /// Ollama's default local origin: plain HTTP on loopback. The safe default upstream — overridden
 /// with `OBOLUS_UPSTREAM_URL` for a remote or proxied model server.
@@ -174,6 +178,25 @@ async fn main() -> anyhow::Result<()> {
     let facilitator = DelegatedFacilitator::new(&facilitator_url)
         .map_err(|e| anyhow::anyhow!("OBOLUS_FACILITATOR_URL: {e}"))?
         .with_timeout(settle_timeout);
+    // The credential a hosted facilitator may require, from a file rather than the URL: a key in
+    // the URL's path would be printed, and one in its query would be broken by the /verify and
+    // /settle suffixes. Read here so an unusable file refuses the launch; re-read before each call.
+    let facilitator = match std::env::var(FACILITATOR_KEY_FILE_VAR).ok() {
+        None => facilitator,
+        Some(path) if path.trim().is_empty() => anyhow::bail!(
+            "{FACILITATOR_KEY_FILE_VAR} is set but empty: unset it to send no key, or name the \
+             file holding the facilitator's bearer token"
+        ),
+        Some(path) => {
+            let key = FacilitatorKey::load(&path)
+                .map_err(|e| anyhow::anyhow!("{FACILITATOR_KEY_FILE_VAR}: {e}"))?;
+            facilitator
+                .with_key(key)
+                .map_err(|e| anyhow::anyhow!("{FACILITATOR_KEY_FILE_VAR}: {e}"))?
+        }
+    };
+    // For the startup line, which is printed after the facilitator has moved into the gateway.
+    let facilitator_has_key = facilitator.has_key();
 
     // The response-head deadline is process-wide — it bounds the wait for *any* backend's head — so
     // it is read once here, before the registry is built, and applied to every backend in it.
@@ -666,6 +689,14 @@ async fn main() -> anyhow::Result<()> {
     // through `RedactedUrl`, which does that and also drops anything that could be a credential
     // (#15): these lines land in journald, container logs and CI output.
     eprintln!("obolus: facilitator (verify/settle) -> {}", RedactedUrl::new(&facilitator_url));
+    eprintln!(
+        "obolus: facilitator key: {}",
+        if facilitator_has_key {
+            "attached, sent as a bearer token on verify and settle (re-read before each call)"
+        } else {
+            "none"
+        }
+    );
     eprintln!(
         "obolus: payment window {max_timeout_seconds} s (advertised as maxTimeoutSeconds): a paid \
          request's upstream must send its response head within {} s of arrival, or the request \
