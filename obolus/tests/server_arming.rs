@@ -2338,6 +2338,177 @@ fn the_challenge_carries_the_default_description_unless_told_to_omit_it() {
     assert!(!response.contains(r#""description""#), "{response}");
 }
 
+// ---- the challenge, byte for byte (#94) ----
+
+/// The body and the `PAYMENT-REQUIRED` header value of a raw 402 response.
+fn challenge_bytes(response: &str) -> (&str, &str) {
+    assert!(response.starts_with("HTTP/1.1 402"), "expected a challenge; got:\n{response}");
+    let (head, body) = response.split_once("\r\n\r\n").expect("a head and a body");
+    let header = head
+        .lines()
+        .find_map(|line| line.strip_prefix("payment-required: "))
+        .unwrap_or_else(|| panic!("no PAYMENT-REQUIRED header in:\n{head}"));
+    (body, header)
+}
+
+/// `value` with the edges every free-text field an operator sets gets in the pins below: a space
+/// at each end, then a line separator and a bidi override before the trailing space. Nothing
+/// trims or rejects these on the way to the wire today, JSON leaves all of them raw, and the log
+/// escapers (`escape_controls`, `legible`) rewrite the last two, so a refactor that trimmed,
+/// escaped or quoted any of these fields on the way to the wire would change the pinned bytes.
+/// Because JSON escapes none of the edge characters, the wire form of an edged value is the edged
+/// wire form of its core.
+fn edged(value: &str) -> String {
+    format!(" {value}\u{2028}\u{202E} ")
+}
+
+/// A JSON string literal holding `value`, which must need no JSON escaping beyond what it carries.
+fn quoted(value: &str) -> String {
+    format!("\"{value}\"")
+}
+
+#[test]
+fn the_challenge_from_an_accepts_array_is_pinned_byte_for_byte() {
+    // Pins the path from operator configuration to the bytes a client signs against, so the
+    // refactor in #94 (an operator offer type converted to the wire type at one point) can show
+    // it changed nothing. Every free-text field is `edged`; the description's core also holds
+    // non-ASCII, a quote and a backslash, the URL a query (a URL printed for a log drops it), the
+    // first `extra` keys out of order and a nested value, and the two entries come in a set order.
+    let url = edged("https://gateway.example/v1/chat/completions?tier=a&x=1");
+    let description = edged(r#"Café — "one" \ request"#);
+    let (asset1, pay_to1, name1) = (
+        edged("0xTEST-ASSET-ADDRESS-NOT-REAL"),
+        edged("0xTEST-PAY-TO-ADDRESS-NOT-REAL"),
+        edged("TEST-TOKEN-NOT-REAL"),
+    );
+    let (asset2, pay_to2, name2) = (
+        edged("0xSECOND-TEST-ASSET-NOT-REAL"),
+        edged("0xSECOND-TEST-PAY-TO-NOT-REAL"),
+        edged("SECOND-TEST-TOKEN"),
+    );
+    let accepts = [
+        r#"[{"network":"eip155:84532","asset":"#,
+        &quoted(&asset1),
+        r#","payTo":"#,
+        &quoted(&pay_to1),
+        r#","amount":"1000","extra":{"version":"1","name":"#,
+        &quoted(&name1),
+        r#","nested":{"z":1,"a":[true,null]}}},{"network":"eip155:421614","asset":"#,
+        &quoted(&asset2),
+        r#","payTo":"#,
+        &quoted(&pay_to2),
+        r#","amount":"25","extra":{"name":"#,
+        &quoted(&name2),
+        r#","version":"2"}}]"#,
+    ]
+    .concat();
+    let live = serve_live(&[
+        ("OBOLUS_ACCEPTS", accepts.as_str()),
+        ("OBOLUS_DESCRIPTION", description.as_str()),
+        ("OBOLUS_RESOURCE", url.as_str()),
+        ("OBOLUS_MAX_TIMEOUT_SECS", "120"),
+    ]);
+    let response = post_unpaid(&live.addr);
+    let (body, header) = challenge_bytes(&response);
+    // Every edge arrives raw and untrimmed; only the description's quote and backslash are
+    // JSON-escaped. `extra`'s keys come out sorted, not as written: serde_json's map is ordered.
+    let expected = [
+        r#"{"x402Version":2,"resource":{"url":"#,
+        &quoted(&url),
+        r#","description":"#,
+        &quoted(&edged(r#"Café — \"one\" \\ request"#)),
+        r#","mimeType":"application/json"},"accepts":[{"scheme":"exact","network":"eip155:84532","#,
+        r#""amount":"1000","asset":"#,
+        &quoted(&asset1),
+        r#","payTo":"#,
+        &quoted(&pay_to1),
+        r#","maxTimeoutSeconds":120,"extra":{"name":"#,
+        &quoted(&name1),
+        r#","nested":{"a":[true,null],"z":1},"version":"1"}},"#,
+        r#"{"scheme":"exact","network":"eip155:421614","amount":"25","asset":"#,
+        &quoted(&asset2),
+        r#","payTo":"#,
+        &quoted(&pay_to2),
+        r#","maxTimeoutSeconds":120,"extra":{"name":"#,
+        &quoted(&name2),
+        r#","version":"2"}}]}"#,
+    ]
+    .concat();
+    assert_eq!(body, expected);
+    // Standard base64 of exactly the body above (checked with `base64 -D` when pinned).
+    assert_eq!(
+        header,
+        concat!(
+            "eyJ4NDAyVmVyc2lvbiI6MiwicmVzb3VyY2UiOnsidXJsIjoiIGh0dHBzOi8vZ2F0ZXdheS5leGFtcGxlL3Yx",
+            "L2NoYXQvY29tcGxldGlvbnM/dGllcj1hJng9MeKAqOKAriAiLCJkZXNjcmlwdGlvbiI6IiBDYWbDqSDigJQg",
+            "XCJvbmVcIiBcXCByZXF1ZXN04oCo4oCuICIsIm1pbWVUeXBlIjoiYXBwbGljYXRpb24vanNvbiJ9LCJhY2Nl",
+            "cHRzIjpbeyJzY2hlbWUiOiJleGFjdCIsIm5ldHdvcmsiOiJlaXAxNTU6ODQ1MzIiLCJhbW91bnQiOiIxMDAw",
+            "IiwiYXNzZXQiOiIgMHhURVNULUFTU0VULUFERFJFU1MtTk9ULVJFQUzigKjigK4gIiwicGF5VG8iOiIgMHhU",
+            "RVNULVBBWS1UTy1BRERSRVNTLU5PVC1SRUFM4oCo4oCuICIsIm1heFRpbWVvdXRTZWNvbmRzIjoxMjAsImV4",
+            "dHJhIjp7Im5hbWUiOiIgVEVTVC1UT0tFTi1OT1QtUkVBTOKAqOKAriAiLCJuZXN0ZWQiOnsiYSI6W3RydWUs",
+            "bnVsbF0sInoiOjF9LCJ2ZXJzaW9uIjoiMSJ9fSx7InNjaGVtZSI6ImV4YWN0IiwibmV0d29yayI6ImVpcDE1",
+            "NTo0MjE2MTQiLCJhbW91bnQiOiIyNSIsImFzc2V0IjoiIDB4U0VDT05ELVRFU1QtQVNTRVQtTk9ULVJFQUzi",
+            "gKjigK4gIiwicGF5VG8iOiIgMHhTRUNPTkQtVEVTVC1QQVktVE8tTk9ULVJFQUzigKjigK4gIiwibWF4VGlt",
+            "ZW91dFNlY29uZHMiOjEyMCwiZXh0cmEiOnsibmFtZSI6IiBTRUNPTkQtVEVTVC1UT0tFTuKAqOKAriAiLCJ2",
+            "ZXJzaW9uIjoiMiJ9fV19",
+        )
+    );
+}
+
+#[test]
+fn the_challenge_from_the_single_chain_variables_is_pinned_byte_for_byte() {
+    // The other door into the challenge, with the description omitted; every free-text field is
+    // `edged`, as in the accepts-array pin. That includes the network: a network off the testnet
+    // allowlist is admitted when armed by name, verbatim, so it is free text too. The chain id is
+    // synthetic, so no real network is armed.
+    let network = edged("eip155:999999999");
+    let url = edged("https://gateway.example/v1/chat/completions");
+    let asset = edged("0xTEST-ASSET-ADDRESS-NOT-REAL");
+    let pay_to = edged("0xTEST-PAY-TO-ADDRESS-NOT-REAL");
+    let name = edged("TEST-TOKEN-NOT-REAL");
+    let extra = [r#"{"name":"#, &quoted(&name), r#","version":"1"}"#].concat();
+    let live = serve_live(&[
+        ("OBOLUS_NETWORK", network.as_str()),
+        ("OBOLUS_ALLOW_MAINNET", network.as_str()),
+        ("OBOLUS_ASSET", asset.as_str()),
+        ("OBOLUS_PAY_TO", pay_to.as_str()),
+        ("OBOLUS_PRICE", "7"),
+        ("OBOLUS_EXTRA", extra.as_str()),
+        ("OBOLUS_OMIT_DESCRIPTION", "1"),
+        ("OBOLUS_RESOURCE", url.as_str()),
+    ]);
+    let response = post_unpaid(&live.addr);
+    let (body, header) = challenge_bytes(&response);
+    let expected = [
+        r#"{"x402Version":2,"resource":{"url":"#,
+        &quoted(&url),
+        r#","mimeType":"application/json"},"accepts":[{"scheme":"exact","network":"#,
+        &quoted(&network),
+        r#","amount":"7","asset":"#,
+        &quoted(&asset),
+        r#","payTo":"#,
+        &quoted(&pay_to),
+        r#","maxTimeoutSeconds":300,"extra":{"name":"#,
+        &quoted(&name),
+        r#","version":"1"}}]}"#,
+    ]
+    .concat();
+    assert_eq!(body, expected);
+    // Standard base64 of exactly the body above (checked with `base64 -D` when pinned).
+    assert_eq!(
+        header,
+        concat!(
+            "eyJ4NDAyVmVyc2lvbiI6MiwicmVzb3VyY2UiOnsidXJsIjoiIGh0dHBzOi8vZ2F0ZXdheS5leGFtcGxlL3Yx",
+            "L2NoYXQvY29tcGxldGlvbnPigKjigK4gIiwibWltZVR5cGUiOiJhcHBsaWNhdGlvbi9qc29uIn0sImFjY2Vw",
+            "dHMiOlt7InNjaGVtZSI6ImV4YWN0IiwibmV0d29yayI6IiBlaXAxNTU6OTk5OTk5OTk54oCo4oCuICIsImFt",
+            "b3VudCI6IjciLCJhc3NldCI6IiAweFRFU1QtQVNTRVQtQUREUkVTUy1OT1QtUkVBTOKAqOKAriAiLCJwYXlU",
+            "byI6IiAweFRFU1QtUEFZLVRPLUFERFJFU1MtTk9ULVJFQUzigKjigK4gIiwibWF4VGltZW91dFNlY29uZHMi",
+            "OjMwMCwiZXh0cmEiOnsibmFtZSI6IiBURVNULVRPS0VOLU5PVC1SRUFM4oCo4oCuICIsInZlcnNpb24iOiIx",
+            "In19XX0=",
+        )
+    );
+}
+
 #[test]
 fn an_empty_description_refuses_and_names_the_omit_flag() {
     let run = run(&[("OBOLUS_DESCRIPTION", "")]);

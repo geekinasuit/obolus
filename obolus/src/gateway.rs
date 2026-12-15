@@ -1393,9 +1393,17 @@ mod tests {
             let (status, _, body) =
                 send(app, completion_request(Some(&x402::encode_payment(&paying(accepted))))).await;
             assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{field}");
-            assert!(
-                challenge_error(&body).unwrap().contains("does not match any payment option"),
-                "{field}: {body}"
+            // Whole, so a change in how a network is formatted shows (#94). The network here is the
+            // one the client echoed, not the operator's; the two repriced messages below carry the
+            // operator's.
+            assert_eq!(
+                challenge_error(&body).unwrap(),
+                format!(
+                    "payment accepts an option (exact on {FIXTURE_NETWORK}) that does not match \
+                     any payment option this resource offers; accept one of the options in this \
+                     challenge exactly as given"
+                ),
+                "{field}"
             );
             assert_eq!(calls.verifies(), 0, "{field}: never verified");
         }
@@ -1452,7 +1460,14 @@ mod tests {
             send(app, completion_request(Some(&x402::encode_payment(&stale)))).await;
         assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
         let error = challenge_error(&body).unwrap();
-        assert!(error.contains("900") && error.contains("now costs 1000"), "{error}");
+        // Whole, so a change in how the network is formatted shows (#94).
+        assert_eq!(
+            error,
+            format!(
+                "payment is for 900 atomic units, but this resource now costs 1000 on \
+                 {FIXTURE_NETWORK}; pay the amount this challenge quotes"
+            )
+        );
         assert_eq!(assert_challenge_headers(&headers, &body).accepts[0].amount, "1000");
         assert_eq!(calls.verifies(), 0);
     }
@@ -3773,8 +3788,16 @@ mod tests {
         let (status, _, body) = send(app, token_request(&padded, Some(RATED_QUOTE))).await;
         assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{body}");
         let error = challenge_error(&body).unwrap();
-        assert!(error.contains("this request costs 15042"), "{error}");
-        assert!(error.contains("exact request body bytes"), "names the cause: {error}");
+        // Whole, so a change in how the network is formatted shows (#94); names the cause.
+        assert_eq!(
+            error,
+            format!(
+                "payment is for 15039 atomic units, but this request costs 15042 on \
+                 {FIXTURE_NETWORK}: token pricing quotes from the exact request body bytes, so a \
+                 body that differs from the one first challenged is priced anew; pay the amount \
+                 this challenge quotes, and resend this body unchanged"
+            )
+        );
         assert_eq!(calls.verifies(), 0);
     }
 
