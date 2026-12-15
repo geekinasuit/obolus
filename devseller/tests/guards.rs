@@ -47,6 +47,7 @@ const OBOLUS_VARS: &[&str] = &[
     "OBOLUS_UPSTREAM_URL",
     "OBOLUS_RESOURCE",
     "OBOLUS_DESCRIPTION",
+    "OBOLUS_OMIT_DESCRIPTION",
     "OBOLUS_MAX_OUTPUT_TOKENS",
     "OBOLUS_ACCEPTS",
     "OBOLUS_NETWORK",
@@ -436,6 +437,26 @@ fn the_output_cap_is_read_as_obolus_reads_it() {
     }
 }
 
+/// The description is read as `obolus` reads it (#115): `OBOLUS_OMIT_DESCRIPTION=1` starts, any
+/// other value is refused, and setting it alongside `OBOLUS_DESCRIPTION` is refused. What the
+/// challenge then carries is pinned in the library, which builds it for both binaries.
+#[test]
+fn the_description_can_be_left_out_through_the_shared_door() {
+    run(&[("OBOLUS_OMIT_DESCRIPTION", "1")]).must_have_got_past_startup();
+
+    let junk = run(&[("OBOLUS_OMIT_DESCRIPTION", "true")]);
+    junk.must_say("the only value it takes is 1");
+    junk.must_have_refused_during_startup();
+
+    let both = run(&[("OBOLUS_OMIT_DESCRIPTION", "1"), ("OBOLUS_DESCRIPTION", "GPU minute")]);
+    both.must_say("OBOLUS_DESCRIPTION and OBOLUS_OMIT_DESCRIPTION are both set");
+    both.must_have_refused_during_startup();
+
+    let empty = run(&[("OBOLUS_DESCRIPTION", "")]);
+    empty.must_say("OBOLUS_OMIT_DESCRIPTION=1");
+    empty.must_have_refused_during_startup();
+}
+
 /// A newline in an operator value the banner prints cannot start a banner line of its own (#16).
 ///
 /// Every run here fails `bind`, so a line reading `listening on` can only have come from a value.
@@ -732,6 +753,7 @@ const REFUSED_WHEN_EMPTY: &[(&str, &[(&str, &str)])] = &[
     ("OBOLUS_ADDR", &[]),
     ("OBOLUS_RESOURCE", &[]),
     ("OBOLUS_DESCRIPTION", &[]),
+    ("OBOLUS_OMIT_DESCRIPTION", &[]),
     ("OBOLUS_MAX_OUTPUT_TOKENS", &[]),
     ("OBOLUS_ACCEPTS", &[]),
     ("OBOLUS_NETWORK", &[]),

@@ -54,7 +54,9 @@ struct AcceptEntry {
 #[derive(Debug, Clone)]
 pub struct SharedOffer {
     pub resource: String,
-    pub description: String,
+    /// `None` leaves `description` out of the challenge, which x402 v2 allows; see
+    /// [`select_description`].
+    pub description: Option<String>,
     pub max_timeout_seconds: u64,
 }
 
@@ -64,7 +66,7 @@ impl SharedOffer {
     pub fn resource_info(&self) -> ResourceInfo {
         ResourceInfo {
             url: self.resource.clone(),
-            description: Some(self.description.clone()),
+            description: self.description.clone(),
             mime_type: Some("application/json".to_string()),
         }
     }
@@ -1038,6 +1040,77 @@ pub fn select_max_output_tokens<F: Fn(&str) -> Option<String>>(
     }
 }
 
+/// The free text a challenge's `resource.description` carries.
+pub const DESCRIPTION_VAR: &str = "OBOLUS_DESCRIPTION";
+
+/// Set to `1` to leave `resource.description` out of every challenge (#115).
+pub const OMIT_DESCRIPTION_VAR: &str = "OBOLUS_OMIT_DESCRIPTION";
+
+/// Why the challenge description was refused. Each is a boot refusal.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DescriptionConfigError {
+    /// `OBOLUS_DESCRIPTION` set to an empty or whitespace-only value. Most often a value that never
+    /// arrived; sent as is it would be `"description": ""`, a state the spec does not name and a
+    /// client may render as a blank label. So it is refused, and the way to send no description is
+    /// named instead.
+    #[error(
+        "OBOLUS_DESCRIPTION is set but empty, so it reached this process carrying nothing. Unset it \
+         to take the default ({default:?}), give it a value, or — to leave the description out of \
+         the challenge — unset it and set OBOLUS_OMIT_DESCRIPTION=1."
+    )]
+    Empty { default: String },
+    /// Both variables set: a description the operator wrote, and a request to send none.
+    #[error(
+        "OBOLUS_DESCRIPTION and OBOLUS_OMIT_DESCRIPTION are both set. One sets the challenge's \
+         description and the other leaves it out, so one of them would sit inert. Keep whichever one \
+         you meant."
+    )]
+    Conflict,
+    /// `OBOLUS_OMIT_DESCRIPTION` set to anything but `1`. Refused rather than ignored, so a value
+    /// such as `true` cannot silently leave the description in.
+    #[error(
+        "OBOLUS_OMIT_DESCRIPTION is {}; the only value it takes is 1. Set it to 1 to leave the \
+         description out of the challenge, or unset it.",
+        if .value.trim().is_empty() { "set but empty".to_string() } else { legible(.value) }
+    )]
+    NotOne { value: String },
+}
+
+/// Read the challenge description. `Some(text)` is sent as `resource.description`; `None` leaves it
+/// out.
+///
+/// - `OBOLUS_OMIT_DESCRIPTION=1` (surrounding whitespace ignored) → `None`. Any other value is
+///   refused.
+/// - `OBOLUS_DESCRIPTION` set → its value, as written. Empty or whitespace-only is refused.
+/// - Both set is refused, whatever their values.
+/// - Neither set → `default`.
+///
+/// `get` is injected as in [`select_telemetry`].
+pub fn select_description<F: Fn(&str) -> Option<String>>(
+    get: F,
+    default: &str,
+) -> Result<Option<String>, DescriptionConfigError> {
+    let omit = get(OMIT_DESCRIPTION_VAR);
+    let description = get(DESCRIPTION_VAR);
+    if omit.is_some() && description.is_some() {
+        return Err(DescriptionConfigError::Conflict);
+    }
+    if let Some(value) = omit {
+        return if value.trim() == "1" {
+            Ok(None)
+        } else {
+            Err(DescriptionConfigError::NotOne { value })
+        };
+    }
+    match description {
+        None => Ok(Some(default.to_string())),
+        Some(text) if text.trim().is_empty() => {
+            Err(DescriptionConfigError::Empty { default: default.to_string() })
+        }
+        Some(text) => Ok(Some(text)),
+    }
+}
+
 /// The prefix every variable either binary reads shares.
 pub const ENV_PREFIX: &str = "OBOLUS_";
 
@@ -1155,6 +1228,94 @@ mod tests {
         }
     }
 
+    fn description_env<'a>(
+        description: Option<&'a str>,
+        omit: Option<&'a str>,
+    ) -> impl Fn(&str) -> Option<String> + 'a {
+        move |key| match key {
+            DESCRIPTION_VAR => description.map(str::to_string),
+            OMIT_DESCRIPTION_VAR => omit.map(str::to_string),
+            _ => None,
+        }
+    }
+
+    const DEFAULT_DESCRIPTION: &str = "One inference request";
+
+    #[test]
+    fn an_unset_description_is_the_default() {
+        assert_eq!(
+            select_description(description_env(None, None), DEFAULT_DESCRIPTION),
+            Ok(Some(DEFAULT_DESCRIPTION.to_string()))
+        );
+    }
+
+    #[test]
+    fn a_description_is_sent_as_written() {
+        assert_eq!(
+            select_description(description_env(Some(" GPU minute "), None), DEFAULT_DESCRIPTION),
+            Ok(Some(" GPU minute ".to_string()))
+        );
+    }
+
+    #[test]
+    fn the_omit_flag_leaves_the_description_out() {
+        for one in ["1", " 1 ", "1\r"] {
+            assert_eq!(
+                select_description(description_env(None, Some(one)), DEFAULT_DESCRIPTION),
+                Ok(None),
+                "{one:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_description_is_refused_and_names_the_omit_flag() {
+        for empty in ["", "  "] {
+            let err = select_description(description_env(Some(empty), None), DEFAULT_DESCRIPTION)
+                .unwrap_err();
+            assert_eq!(err, DescriptionConfigError::Empty { default: DEFAULT_DESCRIPTION.into() });
+            let message = err.to_string();
+            assert!(message.contains("OBOLUS_DESCRIPTION is set but empty"), "{message}");
+            assert!(message.contains("OBOLUS_OMIT_DESCRIPTION=1"), "{message}");
+        }
+    }
+
+    #[test]
+    fn the_omit_flag_and_a_description_together_are_refused() {
+        // On presence, whatever either holds: an empty description alongside the flag is still two
+        // variables set, one of which would sit inert.
+        for (description, omit) in [("GPU minute", "1"), ("", "1"), ("GPU minute", "0")] {
+            assert_eq!(
+                select_description(description_env(Some(description), Some(omit)), DEFAULT_DESCRIPTION),
+                Err(DescriptionConfigError::Conflict),
+                "{description:?} {omit:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_omit_flag_takes_only_one() {
+        for other in ["0", "true", "yes", "11", ""] {
+            let err = select_description(description_env(None, Some(other)), DEFAULT_DESCRIPTION)
+                .unwrap_err();
+            assert_eq!(err, DescriptionConfigError::NotOne { value: other.to_string() });
+            assert!(err.to_string().contains("OBOLUS_OMIT_DESCRIPTION"), "{err}");
+        }
+        let empty = select_description(description_env(None, Some(" ")), DEFAULT_DESCRIPTION);
+        assert!(empty.unwrap_err().to_string().contains("set but empty"));
+    }
+
+    #[test]
+    fn an_omitted_description_is_absent_from_the_resource() {
+        let shared = SharedOffer {
+            resource: "http://127.0.0.1/x".to_string(),
+            description: None,
+            max_timeout_seconds: 60,
+        };
+        let wire = serde_json::to_string(&shared.resource_info()).unwrap();
+        assert_eq!(wire, r#"{"url":"http://127.0.0.1/x","mimeType":"application/json"}"#);
+    }
+
     fn telemetry_env(value: Option<&str>) -> impl Fn(&str) -> Option<String> + '_ {
         move |key| (key == TELEMETRY_VAR).then(|| value.map(str::to_string)).flatten()
     }
@@ -1180,7 +1341,7 @@ mod tests {
     fn shared() -> SharedOffer {
         SharedOffer {
             resource: "http://127.0.0.1:8403/v1/chat/completions".to_string(),
-            description: "One inference request".to_string(),
+            description: Some("One inference request".to_string()),
             max_timeout_seconds: 60,
         }
     }

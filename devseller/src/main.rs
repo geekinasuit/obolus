@@ -51,7 +51,7 @@ use std::sync::Arc;
 use obolus::arming::{check_arming, legible, RedactedUrl, PLACEHOLDER_NETWORK};
 use obolus::backends::{Backends, Kind};
 use obolus::config::{
-    parse_accepts, parse_extra, refuse_non_utf8_vars, select_max_output_tokens,
+    parse_accepts, parse_extra, refuse_non_utf8_vars, select_description, select_max_output_tokens,
     superseded_single_chain_vars,
     validated_option, EntryDefect, SharedOffer, EXTRA_VAR,
 };
@@ -108,6 +108,9 @@ WHERE IT LISTENS, AND WHAT IS BEHIND IT
                                   canned response
     OBOLUS_RESOURCE               resource id in the challenge (default: this address)
     OBOLUS_DESCRIPTION            human description in the challenge
+    OBOLUS_OMIT_DESCRIPTION       1 to leave the description out of the challenge (x402 makes it
+                                  optional), for a client that assumes it is always there; any
+                                  other value is refused, as is setting OBOLUS_DESCRIPTION too
     OBOLUS_MAX_OUTPUT_TOKENS      the largest max_tokens a paid request may carry (default 4096),
                                   as `obolus` enforces it: a paid request with no max_tokens, an
                                   unusable one, 0, or one above this is refused with a 400, as is
@@ -273,7 +276,10 @@ async fn main() -> anyhow::Result<()> {
 
     let shared = SharedOffer {
         resource: env_or("OBOLUS_RESOURCE", &format!("http://{addr}/v1/chat/completions"))?,
-        description: env_or("OBOLUS_DESCRIPTION", "One inference request (development seller)")?,
+        description: select_description(
+            |key| std::env::var(key).ok(),
+            "One inference request (development seller)",
+        )?,
         max_timeout_seconds: 60,
     };
 
