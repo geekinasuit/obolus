@@ -1,13 +1,15 @@
 //! The credential a hosted facilitator may require: a bearer token the operator puts in a file.
 //!
 //! The file is named by `OBOLUS_FACILITATOR_KEY_FILE` and its token is sent as
-//! `Authorization: Bearer <token>` on `/verify` and `/settle`. It is read once at startup, where any
+//! `Authorization: Bearer <token>` on `/verify` and `/settle`; a facilitator that binds each token
+//! to one path takes a file per call instead (see [`KeyFiles`]). It is read once at startup, where any
 //! problem refuses the launch, and then again before every call, so a separate process can replace
 //! it (a minter refreshing a short-lived token, say) without a restart. A re-read that fails —
 //! the file missing, empty, or no longer a regular file — does not fail the call: the last token
 //! that read cleanly is sent instead, and the failure is logged once until the file reads cleanly
-//! again. Failing the call would be worse than a stale key, because `/settle` runs after the paid
-//! answer has been served. A file rewritten in place can also be read part-way through, and a
+//! again. Failing the call would be worse than a stale key, because `/settle` runs after the
+//! upstream has produced the paid answer: failing it throws that work away, uncharged. A file
+//! rewritten in place can also be read part-way through, and a
 //! token cut short still looks like a token, so it would be sent; replacing the file by renaming a
 //! complete one over it is what rules that out.
 //!
@@ -28,6 +30,97 @@ use crate::bearer_key::{bearer_token, KeyDefect};
 /// The largest key file read. A bearer token, even a signed JWT, is a few hundred bytes; the cap
 /// keeps a path pointed at the wrong file from being read whole before every facilitator call.
 pub const MAX_KEY_FILE_BYTES: u64 = 16 * 1024;
+
+/// The variable naming a key file sent on both `/verify` and `/settle`.
+pub const KEY_FILE_VAR: &str = "OBOLUS_FACILITATOR_KEY_FILE";
+/// The variable naming a key file sent on `/verify` only, for a facilitator that binds each token
+/// to one path.
+pub const VERIFY_KEY_FILE_VAR: &str = "OBOLUS_FACILITATOR_VERIFY_KEY_FILE";
+/// The variable naming a key file sent on `/settle` only.
+pub const SETTLE_KEY_FILE_VAR: &str = "OBOLUS_FACILITATOR_SETTLE_KEY_FILE";
+
+/// A key file and the variable that named it, so an error about the file can say where it came
+/// from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedKeyFile {
+    pub var: &'static str,
+    pub path: String,
+}
+
+/// Which key file is sent on which facilitator call, as the three variables above decide it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyFiles {
+    /// No key: neither call carries `Authorization`.
+    None,
+    /// One file, read as one key and sent on both calls.
+    Shared(NamedKeyFile),
+    /// A file for each call. One side may be the shared file, standing in for an override that
+    /// was not given.
+    PerEndpoint { verify: NamedKeyFile, settle: NamedKeyFile },
+}
+
+/// A combination of the key-file variables that is refused at startup.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum KeyFilesError {
+    /// The variable is set to nothing, which more likely means a missing value than "no key".
+    #[error(
+        "{0} is set but empty: unset it to send no key, or name the file holding the \
+         facilitator's bearer token"
+    )]
+    Blank(&'static str),
+    /// Both overrides are set, so the shared file would be sent on neither call.
+    #[error(
+        "{KEY_FILE_VAR} is set alongside both {VERIFY_KEY_FILE_VAR} and {SETTLE_KEY_FILE_VAR}, so \
+         it would be sent on neither call: unset it, or one of the two"
+    )]
+    SharedUnused,
+    /// One override is set with nothing to cover the other call, which would go out with no key.
+    /// Refused rather than allowed: the facilitator would refuse that call on every paid request,
+    /// and a refused `/settle` comes after the upstream has produced the answer, which is then
+    /// thrown away uncharged.
+    #[error(
+        "{set} is set but neither {KEY_FILE_VAR} nor {other_var} is, so /{other} would be sent \
+         with no key: set one of them"
+    )]
+    OneCallOnly { set: &'static str, other_var: &'static str, other: &'static str },
+}
+
+impl KeyFiles {
+    /// Decide from the three variables' values (`None` when unset). An override replaces the
+    /// shared file on its own call; both overrides and the shared file together, or one override
+    /// with nothing for the other call, are refused.
+    pub fn resolve(
+        shared: Option<String>,
+        verify: Option<String>,
+        settle: Option<String>,
+    ) -> Result<Self, KeyFilesError> {
+        let named = |value: Option<String>, var: &'static str| match value {
+            Some(path) if path.trim().is_empty() => Err(KeyFilesError::Blank(var)),
+            other => Ok(other.map(|path| NamedKeyFile { var, path })),
+        };
+        let shared = named(shared, KEY_FILE_VAR)?;
+        let verify = named(verify, VERIFY_KEY_FILE_VAR)?;
+        let settle = named(settle, SETTLE_KEY_FILE_VAR)?;
+        match (shared, verify, settle) {
+            (None, None, None) => Ok(Self::None),
+            (Some(shared), None, None) => Ok(Self::Shared(shared)),
+            (Some(_), Some(_), Some(_)) => Err(KeyFilesError::SharedUnused),
+            (None, Some(verify), Some(settle)) => Ok(Self::PerEndpoint { verify, settle }),
+            (Some(shared), Some(verify), None) => Ok(Self::PerEndpoint { verify, settle: shared }),
+            (Some(shared), None, Some(settle)) => Ok(Self::PerEndpoint { verify: shared, settle }),
+            (None, Some(_), None) => Err(KeyFilesError::OneCallOnly {
+                set: VERIFY_KEY_FILE_VAR,
+                other_var: SETTLE_KEY_FILE_VAR,
+                other: "settle",
+            }),
+            (None, None, Some(_)) => Err(KeyFilesError::OneCallOnly {
+                set: SETTLE_KEY_FILE_VAR,
+                other_var: VERIFY_KEY_FILE_VAR,
+                other: "verify",
+            }),
+        }
+    }
+}
 
 /// Why a facilitator key file could not supply a token. Every variant names the file and nothing
 /// read from it.
@@ -206,6 +299,67 @@ pub(crate) mod tests {
         let path = key_path(name);
         std::fs::write(&path, contents).expect("write the key file");
         path
+    }
+
+    // --- which file goes on which call ---------------------------------------------------------
+
+    fn file(var: &'static str, path: &str) -> NamedKeyFile {
+        NamedKeyFile { var, path: path.to_string() }
+    }
+
+    fn resolve(
+        shared: Option<&str>,
+        verify: Option<&str>,
+        settle: Option<&str>,
+    ) -> Result<KeyFiles, KeyFilesError> {
+        let owned = |v: Option<&str>| v.map(str::to_string);
+        KeyFiles::resolve(owned(shared), owned(verify), owned(settle))
+    }
+
+    #[test]
+    fn key_files_resolve_per_call_with_overrides_replacing_the_shared_file() {
+        let (s, v, t) = (Some("shared"), Some("verify"), Some("settle"));
+        assert_eq!(resolve(None, None, None), Ok(KeyFiles::None));
+        assert_eq!(resolve(s, None, None), Ok(KeyFiles::Shared(file(KEY_FILE_VAR, "shared"))));
+        assert_eq!(
+            resolve(None, v, t),
+            Ok(KeyFiles::PerEndpoint {
+                verify: file(VERIFY_KEY_FILE_VAR, "verify"),
+                settle: file(SETTLE_KEY_FILE_VAR, "settle"),
+            })
+        );
+        assert_eq!(
+            resolve(s, v, None),
+            Ok(KeyFiles::PerEndpoint {
+                verify: file(VERIFY_KEY_FILE_VAR, "verify"),
+                settle: file(KEY_FILE_VAR, "shared"),
+            })
+        );
+        assert_eq!(
+            resolve(s, None, t),
+            Ok(KeyFiles::PerEndpoint {
+                verify: file(KEY_FILE_VAR, "shared"),
+                settle: file(SETTLE_KEY_FILE_VAR, "settle"),
+            })
+        );
+    }
+
+    #[test]
+    fn key_file_combinations_that_would_send_a_file_nowhere_or_a_call_keyless_are_refused() {
+        let (s, v, t) = (Some("shared"), Some("verify"), Some("settle"));
+        assert_eq!(resolve(s, v, t), Err(KeyFilesError::SharedUnused));
+        let verify_only = resolve(None, v, None).unwrap_err();
+        assert!(matches!(verify_only, KeyFilesError::OneCallOnly { other: "settle", .. }));
+        assert!(verify_only.to_string().contains("/settle would be sent with no key"), "{verify_only}");
+        let settle_only = resolve(None, None, t).unwrap_err();
+        assert!(matches!(settle_only, KeyFilesError::OneCallOnly { other: "verify", .. }));
+        for (var, err) in [
+            (KEY_FILE_VAR, resolve(Some(" "), None, None)),
+            (VERIFY_KEY_FILE_VAR, resolve(s, Some(""), None)),
+            (SETTLE_KEY_FILE_VAR, resolve(s, None, Some("\t"))),
+        ] {
+            assert_eq!(err, Err(KeyFilesError::Blank(var)));
+        }
     }
 
     fn refusal(name: &str, contents: &[u8]) -> FacilitatorKeyError {
