@@ -274,18 +274,18 @@ impl std::fmt::Display for RedactedUrl {
 /// every non-ASCII letter, which garbles a message no one is trying to read byte for byte.
 pub fn escape_controls(text: &str) -> String {
     text.chars()
-        .map(|c| {
-            let bidi = matches!(
-                c,
-                '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-            );
-            if c.is_control() || c == '\u{2028}' || c == '\u{2029}' || bidi {
-                c.escape_default().to_string()
-            } else {
-                c.to_string()
-            }
-        })
+        .map(|c| if can_rewrite_a_line(c) { c.escape_default().to_string() } else { c.to_string() })
         .collect()
+}
+
+/// Whether `c` can start a log line or change how one displays: a control (C0, DEL, C1), the Unicode
+/// line or paragraph separator, or a bidirectional formatting character.
+pub(crate) fn can_rewrite_a_line(c: char) -> bool {
+    let bidi = matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    );
+    c.is_control() || c == '\u{2028}' || c == '\u{2029}' || bidi
 }
 
 /// Not byte-exact, and not a whitespace- or case-variant either — does `network` carry non-ASCII

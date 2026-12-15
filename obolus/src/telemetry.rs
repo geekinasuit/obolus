@@ -52,6 +52,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
+use crate::arming::can_rewrite_a_line;
 use crate::x402::PaymentRequirements;
 
 /// The version of the line format [`json_line`] writes. Bumped when a field changes meaning or is
@@ -366,16 +367,55 @@ struct Line<'a> {
 
 /// `event` as one `"kind":"request"` line of JSON, stamped with the schema version. No trailing
 /// newline. This is the wire form `docs/telemetry.md` documents.
+///
+/// No character that can rewrite a line on display — a control, U+2028/U+2029, or a bidirectional
+/// formatting character — appears raw; each is written as a JSON escape (#124).
 pub fn json_line(event: &RequestEvent) -> String {
     // Every field is a string, integer, bool, enum, or a sequence of those, so serialization has no
     // failure mode here; the fallback exists so that this function is total, not because it is
     // reachable.
-    serde_json::to_string(&Line { v: SCHEMA_VERSION, kind: "request", event }).unwrap_or_else(|_| {
-        format!(
-            "{{\"v\":{SCHEMA_VERSION},\"kind\":\"request\",\"ts_ms\":{},\"outcome\":null}}",
-            event.ts_ms
-        )
-    })
+    let line = serde_json::to_string(&Line { v: SCHEMA_VERSION, kind: "request", event })
+        .unwrap_or_else(|_| {
+            format!(
+                "{{\"v\":{SCHEMA_VERSION},\"kind\":\"request\",\"ts_ms\":{},\"outcome\":null}}",
+                event.ts_ms
+            )
+        });
+    escape_line_hazards(line)
+}
+
+/// `line`, a serialized JSON value, with every character [`can_rewrite_a_line`] matches written as a
+/// JSON `\u` escape.
+///
+/// `serde_json` escapes only `"`, `\` and C0 controls (the latter as `\n`-style short forms where
+/// JSON has one), so DEL, C1 controls, U+2028/U+2029 and the bidirectional formatting characters
+/// would otherwise reach the stream raw — from the client's `model`, or from any other string field.
+/// A JSON reader decodes the escape back to the same character, so nothing is lost; what changes is
+/// that a terminal or log viewer shows the escape instead of acting on it (#124). The structure
+/// serde writes outside strings is ASCII with no controls, so a matched character is always inside a
+/// string, where a `\u` escape is valid.
+fn escape_line_hazards(line: String) -> String {
+    if !line.chars().any(can_rewrite_a_line) {
+        return line;
+    }
+    let mut escaped = String::with_capacity(line.len() + 16);
+    for c in line.chars() {
+        if can_rewrite_a_line(c) {
+            push_json_escape(&mut escaped, c);
+        } else {
+            escaped.push(c);
+        }
+    }
+    escaped
+}
+
+/// Append `c` to `out` as JSON spells an escaped character: one `\uXXXX` per UTF-16 code unit, so a
+/// character outside the Basic Multilingual Plane becomes its surrogate pair.
+fn push_json_escape(out: &mut String, c: char) {
+    let mut units = [0u16; 2];
+    for unit in c.encode_utf16(&mut units) {
+        out.push_str(&format!("\\u{unit:04x}"));
+    }
 }
 
 /// A `"kind":"dropped"` line: `count` request events were lost before this point in the stream.
@@ -678,6 +718,51 @@ mod tests {
             Trace { quote_input_tokens: Some(512), quote_max_tokens: Some(1000), ..paid_trace() };
         let line = json_line(&trace.finish(Outcome::Settled, TS));
         assert!(line.ends_with(r#""quote_input_tokens":512,"quote_max_tokens":1000}"#), "{line}");
+    }
+
+    #[test]
+    fn no_string_field_carries_a_raw_character_that_rewrites_a_line() {
+        // The client names the model; the facilitator names the transaction. Neither may reach an
+        // operator's terminal as a bidi override, a C1 control, DEL, or a line separator.
+        let hostile = "a\u{202E}b\u{2066}c\u{200F}d\u{061C}e\u{85}f\u{7F}g\u{2028}h\u{2029}i\nj";
+        let trace = Trace {
+            model: Some(hostile.to_string()),
+            transaction: Some(hostile.to_string()),
+            ..paid_trace()
+        };
+        let line = json_line(&trace.finish(Outcome::Settled, TS));
+        // Each escape spelled with a separate backslash, so this source line holds no escape itself.
+        let spelled = format!(
+            "a{s}u202eb{s}u2066c{s}u200fd{s}u061ce{s}u0085f{s}u007fg{s}u2028h{s}u2029i{s}nj",
+            s = '\\'
+        );
+        assert!(line.contains(&format!(r#""model":"{spelled}""#)), "{line:?}");
+        assert!(line.contains(&format!(r#""transaction":"{spelled}""#)), "{line:?}");
+        assert!(!line.chars().any(can_rewrite_a_line), "{line:?}");
+        // The escape is JSON's own, so a reader gets back exactly what the client sent.
+        let read: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(read["model"], hostile);
+        assert_eq!(read["transaction"], hostile);
+    }
+
+    #[test]
+    fn an_escape_outside_the_basic_plane_is_a_surrogate_pair() {
+        // Nothing escaped today lies outside the Basic Multilingual Plane, but the predicate is
+        // shared, so the escape must stay correct for any character it might come to match.
+        let mut out = String::new();
+        push_json_escape(&mut out, '\u{E0001}');
+        assert_eq!(out, format!("{s}udb40{s}udc01", s = '\\'));
+        let read: String = serde_json::from_str(&format!("\"{out}\"")).unwrap();
+        assert_eq!(read, "\u{E0001}");
+    }
+
+    #[test]
+    fn readable_non_ascii_is_left_as_written() {
+        // Only the characters that can rewrite a line are escaped; a model named in another script
+        // stays legible.
+        let trace = Trace { model: Some("café-модель".to_string()), ..paid_trace() };
+        let line = json_line(&trace.finish(Outcome::Settled, TS));
+        assert!(line.contains(r#""model":"café-модель""#), "{line}");
     }
 
     #[test]
