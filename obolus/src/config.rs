@@ -2,8 +2,9 @@
 //!
 //! A [`crate::gateway::Gateway`] can advertise several ways to pay at once — one per
 //! `(scheme, network)`, e.g. Base and Solana. This module parses the operator-facing
-//! `OBOLUS_ACCEPTS` form — a JSON array of per-chain entries — into [`PaymentRequirements`],
-//! folding in the gateway-wide fields and validating each amount.
+//! `OBOLUS_ACCEPTS` form — a JSON array of per-chain entries — into [`OperatorOffer`]s, folding in
+//! the gateway-wide fields and validating each amount. An offer becomes the wire
+//! [`PaymentRequirements`] at one place, [`OperatorOffer::into_wire`].
 //!
 //! What it deliberately does **not** do is check `(scheme, network)` uniqueness. That rule belongs
 //! to [`Gateway::new`](crate::gateway::Gateway::new), so it holds for every way of building a
@@ -18,7 +19,7 @@ use serde_json::{Map, Value};
 use crate::arming::legible;
 use crate::backends::{parse_rates_json, Backends, ModelRates, RateDefect};
 use crate::gateway::DEFAULT_MAX_OUTPUT_TOKENS;
-use crate::operator_text::EscapedProse;
+use crate::operator_text::{EscapedProse, OperatorText};
 use crate::x402::{
     parse_atomic_amount, validate_atomic_amount, PaymentRequirements, ResourceInfo,
     UnsupportedTransfer, SCHEME_EXACT,
@@ -33,9 +34,9 @@ use crate::x402::{
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct AcceptEntry {
-    network: String,
-    asset: String,
-    pay_to: String,
+    network: OperatorText,
+    asset: OperatorText,
+    pay_to: OperatorText,
     amount: Option<String>,
     /// Passed through to the advertised option untouched. An object by type, because that is the
     /// only shape x402 gives it; for EVM `exact` it carries the token's EIP-712 `name` and `version`.
@@ -91,11 +92,11 @@ pub enum ConfigError {
          which is x402 v1's name for it; obolus speaks x402 v2, where the key is \"amount\". \
          Rename the key — the value keeps its meaning (atomic units, as a decimal string)"
     )]
-    V1AmountKey { network: String },
+    V1AmountKey { network: OperatorText },
 
     /// An entry has no `amount` at all.
     #[error("OBOLUS_ACCEPTS entry for network {network:?} has no \"amount\"")]
-    MissingAmount { network: String },
+    MissingAmount { network: OperatorText },
 
     /// A syntactically valid but empty array. A gateway that advertises nothing can never be paid.
     #[error(
@@ -108,7 +109,7 @@ pub enum ConfigError {
     /// An entry's `amount` is not a non-negative integer in atomic units. Names the offending
     /// network so an operator can find the bad entry.
     #[error("OBOLUS_ACCEPTS entry for network {network:?}: amount {detail}")]
-    BadAmount { network: String, detail: String },
+    BadAmount { network: OperatorText, detail: String },
 
     /// An entry's `network` is empty. It is the match key, so the gateway starts cleanly and 402s
     /// every request forever — the same failure [`Empty`](ConfigError::Empty) guards against,
@@ -120,24 +121,24 @@ pub enum ConfigError {
     /// this is the `""` case, advertising an option that sends money nowhere. Names the entry's
     /// network so an operator can find it.
     #[error("OBOLUS_ACCEPTS entry for network {network:?}: {field} must not be empty")]
-    EmptyField { network: String, field: EntryField },
+    EmptyField { network: OperatorText, field: EntryField },
 
     /// An EVM `exact` entry does not carry the token's EIP-712 domain in its `extra`. See
     /// [`EntryDefect::MissingTokenDomain`].
     #[error("OBOLUS_ACCEPTS entry for network {network:?}: {defect}")]
-    MissingTokenDomain { network: String, defect: EntryDefect },
+    MissingTokenDomain { network: OperatorText, defect: EntryDefect },
 
     /// An entry's `extra` names a transfer method or payment flow this gateway does not run. See
     /// [`EntryDefect::UnsupportedTransfer`].
     #[error("OBOLUS_ACCEPTS entry for network {network:?}: {defect}")]
-    UnsupportedTransfer { network: String, defect: EntryDefect },
+    UnsupportedTransfer { network: OperatorText, defect: EntryDefect },
 }
 
 impl ConfigError {
     /// Name an [`EntryDefect`] as an `OBOLUS_ACCEPTS` problem, tagging it with the entry's network
     /// so an operator can find it in a multi-entry array. The single-chain arm of `main` maps the
     /// same defects onto the variable names *it* reads; see [`validated_option`].
-    fn in_accepts_entry(network: String, defect: EntryDefect) -> Self {
+    fn in_accepts_entry(network: OperatorText, defect: EntryDefect) -> Self {
         match defect {
             EntryDefect::EmptyNetwork => ConfigError::EmptyNetwork,
             EntryDefect::EmptyField { field } => ConfigError::EmptyField { network, field },
@@ -228,6 +229,41 @@ pub enum EntryDefect {
 /// `extra`.
 const EVM_NAMESPACE: &str = "eip155:";
 
+/// One payment option as the operator configured it, validated, before it becomes the wire type.
+///
+/// The fields an operator writes as free text are [`OperatorText`], so a message that names one
+/// escapes it without its author having to remember to (#94). [`OperatorOffer::into_wire`] is the one
+/// place this becomes a [`PaymentRequirements`], and it moves each field across untouched: what the
+/// arming guard checks and what a client signs against are the bytes the operator wrote.
+///
+/// Built only by [`validated_option`], so holding one means its checks passed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OperatorOffer {
+    network: OperatorText,
+    asset: OperatorText,
+    pay_to: OperatorText,
+    /// Validated by [`validate_atomic_amount`], and kept as written.
+    amount: String,
+    max_timeout_seconds: u64,
+    extra: Option<Map<String, Value>>,
+}
+
+impl OperatorOffer {
+    /// The option as a client is offered it. Every field moves across as configured; the scheme is
+    /// `exact`, the only one this gateway runs.
+    pub fn into_wire(self) -> PaymentRequirements {
+        PaymentRequirements {
+            scheme: SCHEME_EXACT.to_string(),
+            network: self.network.into_exposed(),
+            amount: self.amount,
+            asset: self.asset.into_exposed(),
+            pay_to: self.pay_to.into_exposed(),
+            max_timeout_seconds: self.max_timeout_seconds,
+            extra: self.extra.map(Value::Object),
+        }
+    }
+}
+
 /// Build one advertised payment option, applying the validation **both** configuration forms owe.
 ///
 /// This is the single per-option seam: every field an operator can set arrives here, from either
@@ -242,24 +278,24 @@ const EVM_NAMESPACE: &str = "eip155:";
 /// not a value. Two entries spelling one network differently are refused later, by
 /// [`Gateway::new`](crate::gateway::Gateway::new), which sees the whole set (#14).
 pub fn validated_option(
-    network: String,
-    asset: String,
-    pay_to: String,
+    network: OperatorText,
+    asset: OperatorText,
+    pay_to: OperatorText,
     amount: &str,
     extra: Option<Map<String, Value>>,
     shared: &SharedOffer,
-) -> Result<PaymentRequirements, EntryDefect> {
-    if network.trim().is_empty() {
+) -> Result<OperatorOffer, EntryDefect> {
+    if network.expose().trim().is_empty() {
         return Err(EntryDefect::EmptyNetwork);
     }
-    if asset.trim().is_empty() {
+    if asset.expose().trim().is_empty() {
         return Err(EntryDefect::EmptyField { field: EntryField::Asset });
     }
-    if pay_to.trim().is_empty() {
+    if pay_to.expose().trim().is_empty() {
         return Err(EntryDefect::EmptyField { field: EntryField::PayTo });
     }
     let amount = validate_atomic_amount(amount).map_err(EntryDefect::BadAmount)?;
-    if network.starts_with(EVM_NAMESPACE) {
+    if network.expose().starts_with(EVM_NAMESPACE) {
         for key in ["name", "version"] {
             let usable = extra
                 .as_ref()
@@ -271,31 +307,31 @@ pub fn validated_option(
             }
         }
     }
-    let option = PaymentRequirements {
-        scheme: SCHEME_EXACT.to_string(),
+    let offer = OperatorOffer {
         network,
-        amount,
         asset,
         pay_to,
+        amount,
         max_timeout_seconds: shared.max_timeout_seconds,
-        extra: extra.map(Value::Object),
+        extra,
     };
-    if let Some(UnsupportedTransfer { key, value, supported }) = option.unsupported_transfer() {
+    // The transfer policy is the wire type's, so it is judged on the option a client would be
+    // offered.
+    if let Some(UnsupportedTransfer { key, value, supported }) =
+        offer.clone().into_wire().unsupported_transfer()
+    {
         // `value` is the configured JSON, whose own escaping leaves U+2028 and the bidi characters
         // raw, and this defect is printed at startup.
         let value = EscapedProse::new(value);
         return Err(EntryDefect::UnsupportedTransfer { key, value, supported });
     }
-    Ok(option)
+    Ok(offer)
 }
 
 /// Parse an `OBOLUS_ACCEPTS` JSON array into the payment options a gateway advertises, folding in
 /// the `shared` fields and validating each entry via [`validated_option`]. See the module docs on
 /// why `(scheme, network)` uniqueness is *not* checked here.
-pub fn parse_accepts(
-    raw: &str,
-    shared: &SharedOffer,
-) -> Result<Vec<PaymentRequirements>, ConfigError> {
+pub fn parse_accepts(raw: &str, shared: &SharedOffer) -> Result<Vec<OperatorOffer>, ConfigError> {
     // serde quotes an unknown field's name verbatim; `EscapedProse` escapes its message before
     // anything can print it (#16).
     let entries: Vec<AcceptEntry> = serde_json::from_str(raw)
@@ -1352,7 +1388,8 @@ mod tests {
             {"network":"test-net-a","asset":"0xAAA","payTo":"0xPAYA","amount":"1000"},
             {"network":"test-net-b","asset":"0xBBB","payTo":"0xPAYB","amount":"2000"}
         ]"#;
-        let options = parse_accepts(raw, &shared()).unwrap();
+        let options: Vec<PaymentRequirements> =
+            parse_accepts(raw, &shared()).unwrap().into_iter().map(OperatorOffer::into_wire).collect();
         assert_eq!(options.len(), 2);
 
         assert_eq!(options[0].network, "test-net-a");
@@ -1370,6 +1407,36 @@ mod tests {
         }
     }
 
+    /// The one boundary: what the operator wrote is what goes on the wire, byte for byte, however
+    /// it would print. The server-level pin of the same thing is in `tests/server_arming.rs`.
+    #[test]
+    fn an_offer_reaches_the_wire_exactly_as_configured() {
+        let edged = |value: &str| format!(" {value}\u{2028}\u{202E} ");
+        let (network, asset, pay_to, name) =
+            (edged("test-net-a"), edged("0xAAA"), edged("0xPAYA"), edged("TOKEN"));
+        let offer = validated_option(
+            OperatorText::new(network.clone()),
+            OperatorText::new(asset.clone()),
+            OperatorText::new(pay_to.clone()),
+            "1000",
+            Some(serde_json::json!({ "name": name }).as_object().unwrap().clone()),
+            &shared(),
+        )
+        .unwrap();
+        assert_eq!(
+            offer.into_wire(),
+            PaymentRequirements {
+                scheme: SCHEME_EXACT.to_string(),
+                network,
+                amount: "1000".to_string(),
+                asset,
+                pay_to,
+                max_timeout_seconds: 60,
+                extra: Some(serde_json::json!({ "name": name })),
+            }
+        );
+    }
+
     #[test]
     fn the_resource_is_stated_once_from_the_shared_fields() {
         let resource = shared().resource_info();
@@ -1382,9 +1449,9 @@ mod tests {
     fn an_entry_extra_is_advertised_as_given() {
         let raw = r#"[{"network":"test-net-a","asset":"0xAAA","payTo":"0xPAYA","amount":"1000",
                        "extra":{"name":"USDC","version":"2","nested":{"k":[1,2]}}}]"#;
-        let options = parse_accepts(raw, &shared()).unwrap();
+        let option = parse_accepts(raw, &shared()).unwrap().remove(0).into_wire();
         assert_eq!(
-            options[0].extra,
+            option.extra,
             Some(serde_json::json!({ "name": "USDC", "version": "2", "nested": { "k": [1, 2] } }))
         );
     }
@@ -1410,7 +1477,7 @@ mod tests {
             r#"[{"network":"test-net-a","asset":"a","payTo":"p","amount":"1","maxAmountRequired":"1"}]"#,
         ] {
             let err = parse_accepts(raw, &shared()).unwrap_err();
-            assert_eq!(err, ConfigError::V1AmountKey { network: "test-net-a".to_string() }, "{raw}");
+            assert_eq!(err, ConfigError::V1AmountKey { network: OperatorText::new("test-net-a") }, "{raw}");
             let message = err.to_string();
             assert!(message.contains("\"amount\""), "must name the new key: {message}");
             assert!(message.contains("test-net-a"), "must name the entry: {message}");
@@ -1421,7 +1488,7 @@ mod tests {
     fn an_entry_without_an_amount_is_rejected_naming_it() {
         let raw = r#"[{"network":"test-net-a","asset":"a","payTo":"p"}]"#;
         let err = parse_accepts(raw, &shared()).unwrap_err();
-        assert_eq!(err, ConfigError::MissingAmount { network: "test-net-a".to_string() });
+        assert_eq!(err, ConfigError::MissingAmount { network: OperatorText::new("test-net-a") });
     }
 
     #[test]
@@ -1513,7 +1580,7 @@ mod tests {
     }
 
     /// An EVM `exact` entry, built through `parse_accepts` with the given `extra` JSON (or none).
-    fn evm_entry(extra: Option<&str>) -> Result<Vec<PaymentRequirements>, ConfigError> {
+    fn evm_entry(extra: Option<&str>) -> Result<Vec<OperatorOffer>, ConfigError> {
         let extra = extra.map(|e| format!(r#","extra":{e}"#)).unwrap_or_default();
         let raw = format!(
             r#"[{{"network":"eip155:84532","asset":"0xAAA","payTo":"0xPAYA","amount":"1000"{extra}}}]"#
@@ -1524,7 +1591,7 @@ mod tests {
     #[test]
     fn an_evm_option_carrying_the_token_domain_is_accepted() {
         let options = evm_entry(Some(r#"{"name":"USDC","version":"2"}"#)).unwrap();
-        assert_eq!(options[0].extra, Some(serde_json::json!({ "name": "USDC", "version": "2" })));
+        assert_eq!(options[0].clone().into_wire().extra, Some(serde_json::json!({ "name": "USDC", "version": "2" })));
     }
 
     #[test]
@@ -1543,7 +1610,7 @@ mod tests {
             assert_eq!(
                 err,
                 ConfigError::MissingTokenDomain {
-                    network: "eip155:84532".to_string(),
+                    network: OperatorText::new("eip155:84532"),
                     defect: EntryDefect::MissingTokenDomain { key },
                 },
                 "extra {extra:?}"
@@ -1628,9 +1695,9 @@ mod tests {
         let extra = |raw: &str| parse_extra(Some(raw)).unwrap();
         let option = |raw: &str| {
             validated_option(
-                "eip155:84532".into(),
-                "0xAAA".into(),
-                "0xPAYA".into(),
+                OperatorText::new("eip155:84532"),
+                OperatorText::new("0xAAA"),
+                OperatorText::new("0xPAYA"),
                 "1000",
                 extra(raw),
                 &shared(),
@@ -1656,9 +1723,9 @@ mod tests {
         )))
         .unwrap();
         let err = validated_option(
-            "eip155:84532".into(),
-            "0xAAA".into(),
-            "0xPAYA".into(),
+            OperatorText::new("eip155:84532"),
+            OperatorText::new("0xAAA"),
+            OperatorText::new("0xPAYA"),
             "1000",
             extra,
             &shared(),
