@@ -34,9 +34,10 @@ use obolus::config::{
     select_description, select_max_output_tokens,
     select_model_rates, select_pricing,
     select_promo, select_telemetry, superseded_single_chain_vars, validated_option, EntryDefect, EntryField,
-    PricingChoice, SharedOffer, TelemetryChoice, EXTRA_VAR,
+    OperatorOffer, PricingChoice, SharedOffer, TelemetryChoice, EXTRA_VAR,
 };
 use obolus::backends::{load_backends, Backends};
+use obolus::operator_text::OperatorText;
 use obolus::facilitator::DelegatedFacilitator;
 use obolus::facilitator_key::{KeyFiles, KEY_FILE_VAR, SETTLE_KEY_FILE_VAR, VERIFY_KEY_FILE_VAR};
 use obolus::gateway::{router, Access, Gateway, SETTLE_RESERVE_SECS};
@@ -297,7 +298,7 @@ async fn main() -> anyhow::Result<()> {
     // and pays it. Unset, we build the single option from OBOLUS_NETWORK / OBOLUS_ASSET /
     // OBOLUS_PAY_TO / OBOLUS_PRICE / OBOLUS_EXTRA. The `(scheme, network)` uniqueness of the
     // resulting set is enforced by `Gateway::new` below, not here.
-    let requirements: Vec<PaymentRequirements> = match std::env::var("OBOLUS_ACCEPTS") {
+    let offers: Vec<OperatorOffer> = match std::env::var("OBOLUS_ACCEPTS") {
         Ok(raw) => {
             // Set but empty, first — before the supersession bail below and before `parse_accepts`.
             //
@@ -353,9 +354,9 @@ async fn main() -> anyhow::Result<()> {
             // state, which boots and says so. What is rejected here is set-but-empty.
             let extra = parse_extra(std::env::var(EXTRA_VAR).ok().as_deref())?;
             vec![validated_option(
-                env_or("OBOLUS_NETWORK", PLACEHOLDER_NETWORK),
-                env_or("OBOLUS_ASSET", PLACEHOLDER_ASSET),
-                env_or("OBOLUS_PAY_TO", PLACEHOLDER_PAY_TO),
+                OperatorText::new(env_or("OBOLUS_NETWORK", PLACEHOLDER_NETWORK)),
+                OperatorText::new(env_or("OBOLUS_ASSET", PLACEHOLDER_ASSET)),
+                OperatorText::new(env_or("OBOLUS_PAY_TO", PLACEHOLDER_PAY_TO)),
                 &env_or("OBOLUS_PRICE", "1000"),
                 extra,
                 &shared,
@@ -363,6 +364,8 @@ async fn main() -> anyhow::Result<()> {
             .map_err(single_chain_defect)?]
         }
     };
+    let requirements: Vec<PaymentRequirements> =
+        offers.into_iter().map(OperatorOffer::into_wire).collect();
 
     // Which rate prices each request (#57). Unset or `static` keeps the armed per-option amounts;
     // `cost-plus` determines the amount from a declared upstream cost and margin, and `token` from

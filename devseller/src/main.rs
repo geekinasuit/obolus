@@ -53,9 +53,10 @@ use obolus::backends::{Backends, Kind};
 use obolus::config::{
     parse_accepts, parse_extra, refuse_non_utf8_vars, select_description, select_max_output_tokens,
     superseded_single_chain_vars,
-    validated_option, EntryDefect, SharedOffer, EXTRA_VAR,
+    validated_option, EntryDefect, OperatorOffer, SharedOffer, EXTRA_VAR,
 };
 use obolus::gateway::{router, Access, Gateway};
+use obolus::operator_text::OperatorText;
 use obolus::upstream::{OllamaUpstream, Upstream};
 use obolus::x402::PaymentRequirements;
 
@@ -285,7 +286,7 @@ async fn main() -> anyhow::Result<()> {
 
     // The same two configuration doors `obolus` offers, through the same shared checks, so a
     // configuration that works against one works against the other.
-    let requirements: Vec<PaymentRequirements> = match std::env::var("OBOLUS_ACCEPTS") {
+    let offers: Vec<OperatorOffer> = match std::env::var("OBOLUS_ACCEPTS") {
         Ok(raw) if raw.trim().is_empty() => anyhow::bail!(
             "OBOLUS_ACCEPTS is set but empty: it reached this process carrying nothing. Unset it \
              to configure a single chain with OBOLUS_NETWORK / OBOLUS_ASSET / OBOLUS_PAY_TO / \
@@ -304,9 +305,9 @@ async fn main() -> anyhow::Result<()> {
             parse_accepts(&raw, &shared)?
         }
         Err(_) => vec![validated_option(
-            env_or("OBOLUS_NETWORK", PLACEHOLDER_NETWORK)?,
-            env_or("OBOLUS_ASSET", PLACEHOLDER_ASSET)?,
-            env_or("OBOLUS_PAY_TO", PLACEHOLDER_PAY_TO)?,
+            OperatorText::new(env_or("OBOLUS_NETWORK", PLACEHOLDER_NETWORK)?),
+            OperatorText::new(env_or("OBOLUS_ASSET", PLACEHOLDER_ASSET)?),
+            OperatorText::new(env_or("OBOLUS_PAY_TO", PLACEHOLDER_PAY_TO)?),
             &env_or("OBOLUS_PRICE", "1000")?,
             parse_extra(std::env::var(EXTRA_VAR).ok().as_deref())?,
             &shared,
@@ -319,6 +320,8 @@ async fn main() -> anyhow::Result<()> {
             e => anyhow::anyhow!("payment configuration: {e}"),
         })?],
     };
+    let requirements: Vec<PaymentRequirements> =
+        offers.into_iter().map(OperatorOffer::into_wire).collect();
 
     // ---- guards, all of them before anything is advertised -----------------------------------
     //
