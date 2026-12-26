@@ -55,7 +55,8 @@
 //! flag, and a refusal whose stated causes are all visibly false is what makes the flag look like the
 //! answer.
 
-use crate::x402::PaymentRequirements;
+use crate::config::OperatorOffer;
+use crate::operator_text::OperatorText;
 
 /// The default `network` when an operator has configured none: deliberately not a real CAIP-2 id, so
 /// that if it ever reached a chain it would fail there rather than pay a stranger.
@@ -357,7 +358,7 @@ fn is_empty_value(network: &str) -> bool {
      OBOLUS_ALLOW_MAINNET to run on a genuine testnet: that makes this gateway indistinguishable \
      from a mainnet one in its own logs. {}",
     .networks.len(),
-    .networks.iter().map(|n| legible(n)).collect::<Vec<_>>().join(", "),
+    quoted(.networks),
     .diagnosis,
     PINNED_ON,
     arming_remedy(.armed)
@@ -365,12 +366,12 @@ fn is_empty_value(network: &str) -> bool {
 pub struct NotProvablyTestnet {
     /// The offending network ids: distinct, in the order they are first advertised, and none of
     /// them named by the arming value.
-    pub networks: Vec<String>,
+    pub networks: Vec<OperatorText>,
     /// The ids the arming value already names — every one of them advertised and unproven, because
     /// [`ArmingMismatch`] is checked first. Chooses the remedy's wording: "set the variable to" when
     /// empty, "add to it" when not, so that following the text literally never drops an id that
     /// was already armed.
-    pub armed: Vec<String>,
+    pub armed: Vec<OperatorText>,
     /// Newline-separated bullets naming the true cause; empty when no offender has one. Rendered
     /// *before* the generic three-cause text, which it supersedes when it fires.
     ///
@@ -387,7 +388,7 @@ pub struct NotProvablyTestnet {
 
 /// The refusal's closing remedy — how to arm the offenders above, phrased so that following it
 /// literally cannot drop an id the value already names.
-fn arming_remedy(armed: &[String]) -> String {
+fn arming_remedy(armed: &[OperatorText]) -> String {
     if armed.is_empty() {
         "To advertise anyway, set OBOLUS_ALLOW_MAINNET to exactly the id(s) above, comma-separated \
          and nothing else — arming names its target, and a value naming anything else refuses to \
@@ -397,48 +398,53 @@ fn arming_remedy(armed: &[String]) -> String {
         format!(
             "To advertise anyway, add the id(s) above to OBOLUS_ALLOW_MAINNET, which already names \
              {}. Real funds can then move against this gateway's challenge.",
-            armed.iter().map(|n| legible(n)).collect::<Vec<_>>().join(", ")
+            quoted(armed)
         )
     }
 }
 
+/// The ids, each quoted and escaped as [`OperatorText`] displays, comma-separated.
+fn quoted<'a>(ids: impl IntoIterator<Item = &'a OperatorText>) -> String {
+    ids.into_iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+}
+
 /// One rendered group of an [`ArmingMismatch`]: empty when the group is, else `lead` followed by
 /// the quoted ids and a full stop, so a group with nothing in it leaves no dangling sentence.
-fn mismatch_group(lead: &str, ids: &[String]) -> String {
+fn mismatch_group(lead: &str, ids: &[OperatorText]) -> String {
     if ids.is_empty() {
         return String::new();
     }
-    format!("{lead}{}.", ids.iter().map(|n| legible(n)).collect::<Vec<_>>().join(", "))
+    format!("{lead}{}.", quoted(ids))
 }
 
 /// The quoted ids, or `none` when there are none — for the sentences that must still read when a
 /// list is empty.
-fn ids_or(ids: &[String], none: &str) -> String {
+fn ids_or(ids: &[OperatorText], none: &str) -> String {
     if ids.is_empty() {
         return none.to_string();
     }
-    ids.iter().map(|n| legible(n)).collect::<Vec<_>>().join(", ")
+    quoted(ids)
 }
 
 /// The one restart's worth of prescription an [`ArmingMismatch`] closes with: the exact value
 /// that would start this configuration, or the instruction to unset when nothing advertised is
 /// unproven. Both facts are known at the refusal; withholding them costs the operator a second
 /// restart to learn what the first already knew.
-fn arming_prescription(unproven: &[String]) -> String {
+fn arming_prescription(unproven: &[OperatorText]) -> String {
     match unproven {
         [] => "Here nothing is: unset the variable.".to_string(),
-        [only] => format!("Here that is {}.", legible(only)),
+        [only] => format!("Here that is {only}."),
         // The quoted list is for reading — it makes a stray byte visible — but it is not the value:
         // copied with its separators it would arm `" eip155:1"`. So the value is spelled out too,
         // exactly as it goes into the environment, but only when every id is visible ASCII: spelled
         // out raw, an id carrying a newline could print a line of its own (#16).
-        many if many.iter().any(|id| !id.bytes().all(|b| b.is_ascii_graphic())) => {
-            format!("Here that is {}.", ids_or(many, ""))
+        many if many.iter().any(|id| !id.expose().bytes().all(|b| b.is_ascii_graphic())) => {
+            format!("Here that is {}.", quoted(many))
         }
         many => format!(
             "Here that is {} (as one value: OBOLUS_ALLOW_MAINNET={}).",
-            ids_or(many, ""),
-            many.join(",")
+            quoted(many),
+            many.iter().map(OperatorText::expose).collect::<Vec<_>>().join(",")
         ),
     }
 }
@@ -471,17 +477,17 @@ fn arming_prescription(unproven: &[String]) -> String {
 pub struct ArmingMismatch {
     /// Named by the value, advertised by nobody. Includes the plausible typos for the retired
     /// boolean form (`true`, `yes`), which name no network at all.
-    pub unadvertised: Vec<String>,
+    pub unadvertised: Vec<OperatorText>,
     /// Named by the value, advertised, and on the allowlist already — armed for no reason.
-    pub already_testnet: Vec<String>,
+    pub already_testnet: Vec<OperatorText>,
     /// Everything this gateway advertises: distinct, in first-advertised order. Printed because
     /// this refusal runs before the per-option startup lines, so it is the operator's only view of
     /// what the process actually received — the value can be right and the advertisement the
     /// thing that went missing.
-    pub advertised: Vec<String>,
+    pub advertised: Vec<OperatorText>,
     /// The advertised ids that are not provably testnet, named or not: the exact value that would
     /// start this configuration, so the fix is one restart rather than two.
-    pub unproven: Vec<String>,
+    pub unproven: Vec<OperatorText>,
 }
 
 /// Why the assembled payment options cannot be advertised as configured: either the arming value
@@ -525,8 +531,8 @@ pub enum ArmingValueError {
     EmptyEntry { position: usize },
     /// The same id twice — harmless to the check, but a value that is not a set is a value someone
     /// edited without reading, which is the habit this variable must not tolerate.
-    #[error("OBOLUS_ALLOW_MAINNET names {} twice. List each network id once.", legible(.0))]
-    Duplicate(String),
+    #[error("OBOLUS_ALLOW_MAINNET names {0} twice. List each network id once.")]
+    Duplicate(OperatorText),
 }
 
 /// Read `OBOLUS_ALLOW_MAINNET`'s raw value as the set of network ids it arms.
@@ -539,7 +545,7 @@ pub enum ArmingValueError {
 ///
 /// Pure — the caller reads the environment — so this stays testable without process-global state,
 /// as [`check_arming`] does.
-pub fn parse_arming(raw: Option<&str>) -> Result<Vec<String>, ArmingValueError> {
+pub fn parse_arming(raw: Option<&str>) -> Result<Vec<OperatorText>, ArmingValueError> {
     let Some(raw) = raw else {
         return Ok(Vec::new());
     };
@@ -552,15 +558,15 @@ pub fn parse_arming(raw: Option<&str>) -> Result<Vec<String>, ArmingValueError> 
     if raw.trim() == "1" {
         return Err(ArmingValueError::RetiredBooleanForm);
     }
-    let mut ids: Vec<String> = Vec::new();
+    let mut ids: Vec<OperatorText> = Vec::new();
     for (index, entry) in raw.split(',').enumerate() {
         if entry.trim().is_empty() {
             return Err(ArmingValueError::EmptyEntry { position: index + 1 });
         }
         if ids.iter().any(|seen| seen == entry) {
-            return Err(ArmingValueError::Duplicate(entry.to_string()));
+            return Err(ArmingValueError::Duplicate(OperatorText::new(entry)));
         }
-        ids.push(entry.to_string());
+        ids.push(OperatorText::new(entry));
     }
     Ok(ids)
 }
@@ -588,23 +594,23 @@ pub fn is_provably_testnet(network: &str) -> bool {
 /// guard already had.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArmedRequirements {
-    requirements: Vec<PaymentRequirements>,
-    unproven: Vec<String>,
+    offers: Vec<OperatorOffer>,
+    unproven: Vec<OperatorText>,
     diagnosis: String,
 }
 
 impl ArmedRequirements {
     /// The checked option set, as it was handed to the guard — order and duplicates preserved
     /// (`Gateway::new` is what rejects the latter).
-    pub fn requirements(&self) -> &[PaymentRequirements] {
-        &self.requirements
+    pub fn offers(&self) -> &[OperatorOffer] {
+        &self.offers
     }
 
     /// The advertised networks that are not provably testnet — distinct, in first-advertised
     /// order, and every one of them named by the arming value, or this value would not exist.
     /// Empty means nothing was armed and everything advertised is on the allowlist: the only
     /// evidence on which a caller may claim testnet-by-construction.
-    pub fn unproven(&self) -> &[String] {
+    pub fn unproven(&self) -> &[OperatorText] {
         &self.unproven
     }
 
@@ -616,9 +622,9 @@ impl ArmedRequirements {
     }
 
     /// Give up the witness for the option set itself. For `Gateway::new`; a caller that wants the
-    /// list without consuming the proof has [`requirements`](Self::requirements).
-    pub fn into_requirements(self) -> Vec<PaymentRequirements> {
-        self.requirements
+    /// list without consuming the proof has [`offers`](Self::offers).
+    pub fn into_offers(self) -> Vec<OperatorOffer> {
+        self.offers
     }
 }
 
@@ -667,38 +673,39 @@ impl ArmedRequirements {
 /// an empty arming set, since it has no override. The constructor still enforces `(scheme, network)`
 /// uniqueness itself — a correctness invariant with no override, unlike this one.
 pub fn check_arming(
-    requirements: &[PaymentRequirements],
-    armed: &[String],
+    offers: &[OperatorOffer],
+    armed: &[OperatorText],
 ) -> Result<ArmedRequirements, ArmingRefusal> {
     // Distinct, in first-advertised order. Two `OBOLUS_ACCEPTS` entries can name the same bad
     // network, and this guard runs before `Gateway::new`'s duplicate check would reject the pair —
     // so listing the id twice, with its whole diagnosis paragraph repeated byte-identically, is what
     // the operator would see.
-    let mut unproven: Vec<String> = Vec::new();
-    for r in requirements {
-        if !is_provably_testnet(&r.network) && !unproven.contains(&r.network) {
-            unproven.push(r.network.clone());
+    let mut unproven: Vec<OperatorText> = Vec::new();
+    for offer in offers {
+        let network = offer.network();
+        if !is_provably_testnet(network.expose()) && !unproven.contains(network) {
+            unproven.push(network.clone());
         }
     }
 
     // The value first: everything it names must be an advertised, unproven network.
-    let mut unadvertised: Vec<String> = Vec::new();
-    let mut already_testnet: Vec<String> = Vec::new();
+    let mut unadvertised: Vec<OperatorText> = Vec::new();
+    let mut already_testnet: Vec<OperatorText> = Vec::new();
     for id in armed {
         if unproven.contains(id) {
             continue;
         }
-        if requirements.iter().any(|r| &r.network == id) {
+        if offers.iter().any(|offer| offer.network() == id) {
             already_testnet.push(id.clone());
         } else {
             unadvertised.push(id.clone());
         }
     }
     if !unadvertised.is_empty() || !already_testnet.is_empty() {
-        let mut advertised: Vec<String> = Vec::new();
-        for r in requirements {
-            if !advertised.contains(&r.network) {
-                advertised.push(r.network.clone());
+        let mut advertised: Vec<OperatorText> = Vec::new();
+        for offer in offers {
+            if !advertised.contains(offer.network()) {
+                advertised.push(offer.network().clone());
             }
         }
         return Err(ArmingMismatch { unadvertised, already_testnet, advertised, unproven }.into());
@@ -707,13 +714,14 @@ pub fn check_arming(
     // Then the advertisement: every unproven network must be named. The armed ids are not
     // offenders and are kept out of the list — the refusal must not blame the id the operator
     // deliberately armed alongside the one they did not.
-    let unnamed: Vec<String> = unproven.iter().filter(|n| !armed.contains(n)).cloned().collect();
+    let unnamed: Vec<OperatorText> =
+        unproven.iter().filter(|n| !armed.contains(n)).cloned().collect();
     if !unnamed.is_empty() {
         let diagnosis = diagnose(&unnamed);
         return Err(NotProvablyTestnet { networks: unnamed, diagnosis, armed: armed.to_vec() }.into());
     }
     let diagnosis = if unproven.is_empty() { String::new() } else { diagnose(&unproven) };
-    Ok(ArmedRequirements { requirements: requirements.to_vec(), unproven, diagnosis })
+    Ok(ArmedRequirements { offers: offers.to_vec(), unproven, diagnosis })
 }
 
 /// Build the diagnosis for a set of unproven networks: one bullet per *kind* of defect, naming every
@@ -774,13 +782,11 @@ pub fn check_arming(
 /// and the short-name clause called it an x402 short name (it is Obolus's own default, chosen for
 /// *not* being a chain id). The suite built that exact value and asserted only that three lead-ins
 /// were *present*. When adding a clause, assert what it says about the fixture, not that it appeared.
-pub fn diagnose(unproven: &[String]) -> String {
-    let named = |predicate: fn(&str) -> bool| -> Vec<&str> {
-        unproven.iter().map(String::as_str).filter(|n| predicate(n)).collect()
+pub fn diagnose(unproven: &[OperatorText]) -> String {
+    let named = |predicate: fn(&str) -> bool| -> Vec<&OperatorText> {
+        unproven.iter().filter(|n| predicate(n.expose())).collect()
     };
-    let list = |ids: &[&str]| -> String {
-        ids.iter().map(|n| legible(n)).collect::<Vec<_>>().join(", ")
-    };
+    let list = |ids: &[&OperatorText]| -> String { quoted(ids.iter().copied()) };
 
     let mut clauses: Vec<String> = Vec::new();
 
@@ -818,9 +824,7 @@ pub fn diagnose(unproven: &[String]) -> String {
     // is one keystroke away from, and a list of offenders alone would withhold it.
     let near_misses: Vec<String> = unproven
         .iter()
-        .filter_map(|n| {
-            near_miss(n).map(|admitted| format!("{} vs {}", legible(n), legible(admitted)))
-        })
+        .filter_map(|n| near_miss(n.expose()).map(|admitted| format!("{n} vs {}", legible(admitted))))
         .collect();
     if !near_misses.is_empty() {
         clauses.push(format!(
@@ -844,7 +848,7 @@ pub fn diagnose(unproven: &[String]) -> String {
         .iter()
         .map(|n| {
             let as_debug = format!("{n:?}");
-            let as_legible = legible(n);
+            let as_legible = n.to_string();
             if as_debug == as_legible {
                 as_legible
             } else {
@@ -906,8 +910,8 @@ pub fn diagnose(unproven: &[String]) -> String {
 /// the banner's disclaimer on `diagnose(..).is_empty()` instead collapses that to two, so the
 /// all-diagnosable case claims a defect in "some of them" and then quantifies "for any it does not
 /// name" over the empty set. A `String` cannot distinguish those; only the data can.
-pub fn undiagnosed(unproven: &[String]) -> Vec<&str> {
-    unproven.iter().map(String::as_str).filter(|n| !is_diagnosable(n)).collect()
+pub fn undiagnosed(unproven: &[OperatorText]) -> Vec<&OperatorText> {
+    unproven.iter().filter(|n| !is_diagnosable(n)).collect()
 }
 
 /// Does [`diagnose`] name this value? Asked of `diagnose` itself rather than re-listing its
@@ -921,15 +925,15 @@ pub fn undiagnosed(unproven: &[String]) -> Vec<&str> {
 /// Derived rather than enumerated because the enumerated version was a second hand-maintained list
 /// of the same defect kinds, and the test meant to hold the two in step walked a *third* — so a
 /// sixth clause added to `diagnose` alone was exercised by no fixture and the suite stayed green.
-fn is_diagnosable(network: &str) -> bool {
-    let one = [network.to_string()];
+fn is_diagnosable(network: &OperatorText) -> bool {
+    let one = [network.clone()];
     !diagnose(&one).is_empty()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::x402::SCHEME_EXACT;
+    use crate::x402::{PaymentRequirements, SCHEME_EXACT};
 
     fn shown(url: &str) -> String {
         RedactedUrl::new(url).to_string()
@@ -1013,8 +1017,8 @@ mod tests {
     }
 
     /// Only `network` matters to the guard; everything else is filler.
-    fn req(network: &str) -> PaymentRequirements {
-        PaymentRequirements {
+    fn req(network: &str) -> OperatorOffer {
+        OperatorOffer::from_wire(PaymentRequirements {
             scheme: SCHEME_EXACT.to_string(),
             network: network.to_string(),
             amount: "1000".to_string(),
@@ -1022,7 +1026,7 @@ mod tests {
             pay_to: "0xTEST-PAY-TO-ADDRESS-NOT-REAL".to_string(),
             max_timeout_seconds: 60,
             extra: None,
-        }
+        })
     }
 
     /// Base mainnet. The teeth: if the guard were inverted, absent, or a no-op, this is the input
@@ -1062,8 +1066,8 @@ mod tests {
         }
     }
 
-    fn armed(ids: &[&str]) -> Vec<String> {
-        ids.iter().map(|id| id.to_string()).collect()
+    fn armed(ids: &[&str]) -> Vec<OperatorText> {
+        ids.iter().map(|id| OperatorText::new(*id)).collect()
     }
 
     // One constant per clause, shared by the positive AND negative assertions on purpose. Half these
@@ -1099,7 +1103,7 @@ mod tests {
         // produce a clause. **The residue block underneath is where the teeth are:** it is the only
         // part that can fail, and it rules out a clause quietly becoming a catch-all.
         for (value, kind) in one_fixture_per_defect_kind() {
-            let one = vec![value.to_string()];
+            let one = vec![OperatorText::new(value)];
             assert!(
                 undiagnosed(&one).is_empty(),
                 "{kind}: `is_diagnosable` does not know about this kind, but `diagnose` does — the \
@@ -1114,7 +1118,7 @@ mod tests {
 
         // And the residue direction, which is what makes the two assertions above discriminating
         // rather than satisfiable by an always-true predicate.
-        let residue = vec![BASE_MAINNET.to_string()];
+        let residue = vec![OperatorText::new(BASE_MAINNET)];
         assert_eq!(
             undiagnosed(&residue),
             vec![BASE_MAINNET],
@@ -1636,7 +1640,7 @@ mod tests {
         // Quoted, so the trailing space is actually visible — it is invisible everywhere else.
         assert!(msg.contains("\"eip155:84532 \""), "offender must be quoted, got: {msg}");
         // Diagnosis is never admission: the guard still refuses.
-        assert_eq!(err.networks, vec!["eip155:84532 ".to_string()]);
+        assert_eq!(err.networks, vec![OperatorText::new("eip155:84532 ")]);
     }
 
     #[test]
@@ -1650,7 +1654,7 @@ mod tests {
     #[test]
     fn an_unarmed_mainnet_network_refuses_to_start() {
         let err = unproven_of(check_arming(&[req(BASE_MAINNET)], &[]).unwrap_err());
-        assert_eq!(err.networks, vec![BASE_MAINNET.to_string()]);
+        assert_eq!(err.networks, vec![OperatorText::new(BASE_MAINNET)]);
         // The message must name the offender and the flag, or an operator cannot act on it.
         let msg = err.to_string();
         assert!(msg.contains(BASE_MAINNET), "must name the network, got: {msg}");
@@ -1666,9 +1670,9 @@ mod tests {
 
     #[test]
     fn the_same_mainnet_network_starts_when_armed() {
-        let unproven = check_arming(&[req(BASE_MAINNET)], &[BASE_MAINNET.to_string()]).unwrap().unproven().to_vec();
+        let unproven = check_arming(&[req(BASE_MAINNET)], &[OperatorText::new(BASE_MAINNET)]).unwrap().unproven().to_vec();
         // Reported back, not swallowed: the caller needs it to print an honest banner.
-        assert_eq!(unproven, vec![BASE_MAINNET.to_string()]);
+        assert_eq!(unproven, vec![OperatorText::new(BASE_MAINNET)]);
     }
 
     #[test]
@@ -1696,7 +1700,7 @@ mod tests {
             req("eip155:421614"),
         ];
         let err = unproven_of(check_arming(&reqs, &[]).unwrap_err());
-        assert_eq!(err.networks, vec![BASE_MAINNET.to_string()]);
+        assert_eq!(err.networks, vec![OperatorText::new(BASE_MAINNET)]);
     }
 
     #[test]
@@ -1705,7 +1709,7 @@ mod tests {
         // or testnet; a denylist implementation would wave it through, an allowlist refuses.
         let unknown = "eip155:99999999";
         let err = unproven_of(check_arming(&[req(unknown)], &[]).unwrap_err());
-        assert_eq!(err.networks, vec![unknown.to_string()]);
+        assert_eq!(err.networks, vec![OperatorText::new(unknown)]);
     }
 
     #[test]
@@ -1714,7 +1718,7 @@ mod tests {
         let err = unproven_of(check_arming(&reqs, &[]).unwrap_err());
         assert_eq!(
             err.networks,
-            vec![BASE_MAINNET.to_string(), "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp".to_string()],
+            vec![OperatorText::new(BASE_MAINNET), OperatorText::new("solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp")],
         );
     }
 
@@ -1956,7 +1960,7 @@ mod tests {
         let err = unproven_of(check_arming(&[req("base-sepolia"), req("base-sepolia")], &[]).unwrap_err());
         let rendered = err.to_string();
 
-        assert_eq!(err.networks, vec!["base-sepolia".to_string()], "offenders must be distinct");
+        assert_eq!(err.networks, vec![OperatorText::new("base-sepolia")], "offenders must be distinct");
         assert!(rendered.contains("advertise 1 network(s)"), "count must be distinct:\n{rendered}");
         assert_eq!(
             rendered.matches(SHORT_NAME_CLAUSE).count(),
@@ -2025,17 +2029,54 @@ mod tests {
 
     // ── The witness ─────────────────────────────────────────────────────────────────────────────
 
+    /// A network id carrying one character of each kind [`can_rewrite_a_line`] matches: C0 (newline,
+    /// carriage return, escape), C1 (NEL), the line and paragraph separators, and bidirectional
+    /// formatting.
+    const LINE_FORGER: &str = "eip155:\n8453\r\u{1b}[2J\u{85}\u{2028}\u{2029}\u{202E}\u{2066}\u{061C}";
+
+    /// The characters of `text` that [`can_rewrite_a_line`] matches, other than `\n`.
+    fn raw_rewriters_but_newline(text: &str) -> Vec<char> {
+        text.chars().filter(|&c| c != '\n' && can_rewrite_a_line(c)).collect()
+    }
+
+    #[test]
+    fn a_hostile_network_id_cannot_forge_a_line_in_any_arming_message() {
+        let forger = OperatorText::new(LINE_FORGER);
+
+        // Unarmed refusal, diagnosis included. The message prints newlines of its own, so `\n` is
+        // judged by count against the same refusal for the id without one.
+        let refused = check_arming(&[req(LINE_FORGER), req(ETH_MAINNET)], &[]).unwrap_err().to_string();
+        assert_eq!(raw_rewriters_but_newline(&refused), Vec::<char>::new(), "{refused:?}");
+        let tame = LINE_FORGER.replace('\n', "");
+        let tame_refused = check_arming(&[req(&tame), req(ETH_MAINNET)], &[]).unwrap_err().to_string();
+        assert_eq!(refused.matches('\n').count(), tame_refused.matches('\n').count(), "{refused:?}");
+
+        // The mismatch, with the forger both named by the value and among the unproven ids, so the
+        // prescription's several-ids branch renders it too. Its message has no newline of its own.
+        for (offers, armed) in [
+            (vec![req(BASE_MAINNET)], vec![forger.clone()]),
+            (vec![req(LINE_FORGER), req(ETH_MAINNET)], vec![OperatorText::new(BASE_MAINNET)]),
+        ] {
+            let mismatch = mismatch_of(check_arming(&offers, &armed).unwrap_err()).to_string();
+            assert!(!mismatch.chars().any(can_rewrite_a_line), "{mismatch:?}");
+        }
+
+        // A duplicated entry in the arming value itself.
+        let duplicate = parse_arming(Some(&format!("{LINE_FORGER},{LINE_FORGER}"))).unwrap_err().to_string();
+        assert!(!duplicate.chars().any(can_rewrite_a_line), "{duplicate:?}");
+    }
+
     #[test]
     fn the_witness_carries_the_checked_set_and_what_was_armed() {
         // Order and duplicates preserved: the witness is the option set as handed over, and
         // `Gateway::new` is what rejects a duplicate pair.
         let reqs = [req("eip155:84532"), req(BASE_MAINNET), req("eip155:84532")];
         let witness = check_arming(&reqs, &armed(&[BASE_MAINNET])).unwrap();
-        assert_eq!(witness.requirements(), &reqs[..]);
+        assert_eq!(witness.offers(), &reqs[..]);
         assert_eq!(witness.unproven(), &armed(&[BASE_MAINNET])[..]);
         // The diagnosis is the one the refusal would have printed for the same ids.
         assert_eq!(witness.diagnosis(), diagnose(&armed(&[BASE_MAINNET])));
-        assert_eq!(witness.clone().into_requirements(), reqs.to_vec());
+        assert_eq!(witness.clone().into_offers(), reqs.to_vec());
 
         // Nothing unproven, nothing to diagnose — not even the placeholder, which is admitted.
         let clean = check_arming(&[req("eip155:84532"), req(PLACEHOLDER_NETWORK)], &[]).unwrap();
@@ -2047,7 +2088,7 @@ mod tests {
 
     #[test]
     fn an_unset_arming_value_arms_nothing() {
-        assert_eq!(parse_arming(None).unwrap(), Vec::<String>::new());
+        assert_eq!(parse_arming(None).unwrap(), Vec::<OperatorText>::new());
     }
 
     #[test]
@@ -2109,7 +2150,7 @@ mod tests {
     #[test]
     fn a_duplicated_arming_entry_is_refused() {
         let err = parse_arming(Some("eip155:8453,eip155:1,eip155:8453")).unwrap_err();
-        assert_eq!(err, ArmingValueError::Duplicate(BASE_MAINNET.to_string()));
+        assert_eq!(err, ArmingValueError::Duplicate(OperatorText::new(BASE_MAINNET)));
         assert!(err.to_string().contains("\"eip155:8453\" twice"), "got: {err}");
     }
 
@@ -2119,7 +2160,7 @@ mod tests {
         // names only it, never the id the operator deliberately armed beside it.
         let reqs = [req(BASE_MAINNET), req("eip155:84532"), req(ETH_MAINNET)];
         let err = unproven_of(check_arming(&reqs, &armed(&[BASE_MAINNET])).unwrap_err());
-        assert_eq!(err.networks, vec![ETH_MAINNET.to_string()]);
+        assert_eq!(err.networks, vec![OperatorText::new(ETH_MAINNET)]);
         assert_eq!(err.armed, armed(&[BASE_MAINNET]));
         let msg = err.to_string();
         assert!(msg.contains("\"eip155:1\""), "must name the unnamed offender, got: {msg}");

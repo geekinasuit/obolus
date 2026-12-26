@@ -320,8 +320,10 @@ async fn main() -> anyhow::Result<()> {
             e => anyhow::anyhow!("payment configuration: {e}"),
         })?],
     };
+    // The guards below read the wire form, as the verifier they share takes it; the arming check and
+    // the gateway take the offers. Both come from `offers` and neither is changed afterwards.
     let requirements: Vec<PaymentRequirements> =
-        offers.into_iter().map(OperatorOffer::into_wire).collect();
+        offers.iter().cloned().map(OperatorOffer::into_wire).collect();
 
     // ---- guards, all of them before anything is advertised -----------------------------------
     //
@@ -349,7 +351,7 @@ async fn main() -> anyhow::Result<()> {
     // network not on the pinned testnet allowlist. The refusal's own remedy is written for
     // `obolus` and offers the arming value; here that instruction leads only to the refusal above,
     // so the text says so before the operator tries it.
-    let armed_requirements = check_arming(&requirements, &[]).map_err(|e| {
+    let armed_requirements = check_arming(&offers, &[]).map_err(|e| {
         anyhow::anyhow!(
             "{e}\nobolus-devseller has no arming override, so that remedy does not exist here: the \
              only fix is a network on the pinned testnet allowlist."

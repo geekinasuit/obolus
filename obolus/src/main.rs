@@ -43,7 +43,6 @@ use obolus::facilitator_key::{KeyFiles, KEY_FILE_VAR, SETTLE_KEY_FILE_VAR, VERIF
 use obolus::gateway::{router, Access, Gateway, SETTLE_RESERVE_SECS};
 use obolus::pricing::{CostPlus, PriceDeterminer, Promotional, StaticPrice, TokenPrice};
 use obolus::telemetry::LineSink;
-use obolus::x402::PaymentRequirements;
 
 /// Deliberately not 8402, which x402 client-side tooling tends to bind.
 const DEFAULT_ADDR: &str = "127.0.0.1:8403";
@@ -364,9 +363,6 @@ async fn main() -> anyhow::Result<()> {
             .map_err(single_chain_defect)?]
         }
     };
-    let requirements: Vec<PaymentRequirements> =
-        offers.into_iter().map(OperatorOffer::into_wire).collect();
-
     // Which rate prices each request (#57). Unset or `static` keeps the armed per-option amounts;
     // `cost-plus` determines the amount from a declared upstream cost and margin, and `token` from
     // per-model token rates (#31). Selected here,
@@ -457,7 +453,7 @@ async fn main() -> anyhow::Result<()> {
         })?),
     };
     let armed_for = parse_arming(raw_arming.as_deref())?;
-    let armed_requirements = check_arming(&requirements, &armed_for)?;
+    let armed_requirements = check_arming(&offers, &armed_for)?;
     // Read off the witness before it is consumed below. The diagnosis travels with the checked
     // set so that the armed banner cannot disclaim knowledge this module has.
     let unproven_networks = armed_requirements.unproven().to_vec();
@@ -476,7 +472,7 @@ async fn main() -> anyhow::Result<()> {
     //
     // `new` takes the guard's witness, not the vector: the type is what makes "checked before
     // advertised" a property of the constructor rather than of this file's ordering. The witness
-    // holds its own copy of the option set; `requirements` stays for the banner below, and neither
+    // holds its own copy of the option set; `offers` stays for the banner below, and neither
     // is mutated after the guard ran, so they cannot drift.
     let gateway =
         Gateway::new(facilitator, backends.clone(), shared.resource_info(), armed_requirements)
@@ -787,30 +783,30 @@ async fn main() -> anyhow::Result<()> {
             p.discount_bps, p.start, p.end
         );
     }
-    eprintln!("obolus: advertising {} payment option(s):", requirements.len());
-    for r in &requirements {
+    eprintln!("obolus: advertising {} payment option(s):", offers.len());
+    for r in &offers {
         match pricing {
             // Static: the armed amount IS the price, so it stays on the option line.
             PricingChoice::Static => eprintln!(
                 "obolus:   - network {} / asset {} / pay-to {} / {} atomic units",
-                legible(&r.network),
-                legible(&r.asset),
-                legible(&r.pay_to),
-                r.amount
+                r.network(),
+                r.asset(),
+                r.pay_to(),
+                r.amount()
             ),
             // Cost-plus: the armed amount is inert (the rate above determines it), so print the
             // option without it rather than a number no client would pay.
             PricingChoice::CostPlus { .. } => eprintln!(
                 "obolus:   - network {} / asset {} / pay-to {} / priced by the cost-plus rate above",
-                legible(&r.network),
-                legible(&r.asset),
-                legible(&r.pay_to)
+                r.network(),
+                r.asset(),
+                r.pay_to()
             ),
             PricingChoice::Token => eprintln!(
                 "obolus:   - network {} / asset {} / pay-to {} / priced by the token rate above",
-                legible(&r.network),
-                legible(&r.asset),
-                legible(&r.pay_to)
+                r.network(),
+                r.asset(),
+                r.pay_to()
             ),
         }
     }
@@ -821,7 +817,7 @@ async fn main() -> anyhow::Result<()> {
     // unproven. Nested inside a branch, an armed array carrying both a real mainnet and a placeholder
     // would report the mainnet half and stay silent about the placeholder half — on the one instance
     // where money is real.
-    let placeholders = requirements.iter().filter(|r| r.network == PLACEHOLDER_NETWORK).count();
+    let placeholders = offers.iter().filter(|r| r.network() == PLACEHOLDER_NETWORK).count();
 
     // The banner must not be able to lie. It is keyed on what is actually unproven, never on the
     // variable being set: `check_arming` refuses a value that names nothing unproven, so an
@@ -859,7 +855,7 @@ async fn main() -> anyhow::Result<()> {
                  each of those is a mainnet, a typo, or a testnet added to x402 after this build, \
                  and Obolus cannot tell which, so treat this gateway as able to move real funds \
                  until you have confirmed otherwise.",
-                unexplained.iter().map(|n| legible(n)).collect::<Vec<_>>().join(", ")
+                unexplained.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
             )
         };
         eprintln!(
@@ -873,7 +869,7 @@ async fn main() -> anyhow::Result<()> {
             // escaped so a homoglyph or NO-BREAK SPACE does not reach the one banner an operator
             // reads during an incident looking exactly like the id they meant to configure. Same
             // rendering as the refusal, deliberately.
-            unproven_networks.iter().map(|n| legible(n)).collect::<Vec<_>>().join(", "),
+            unproven_networks.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "),
             cause,
             PINNED_ON,
             // Already prefixed with its own newline-and-bullet, and empty when nothing is
@@ -910,7 +906,7 @@ async fn main() -> anyhow::Result<()> {
              placeholder itself. (Setting OBOLUS_ACCEPTS alongside the single-chain variables \
              cannot produce this line — that combination refuses to start.) Compare the \
              per-option lines above against what you set.",
-            requirements.len()
+            offers.len()
         );
     }
 

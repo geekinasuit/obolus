@@ -236,7 +236,8 @@ const EVM_NAMESPACE: &str = "eip155:";
 /// place this becomes a [`PaymentRequirements`], and it moves each field across untouched: what the
 /// arming guard checks and what a client signs against are the bytes the operator wrote.
 ///
-/// Built only by [`validated_option`], so holding one means its checks passed.
+/// Built only by [`validated_option`], so holding one means its checks passed. (Unit tests have one
+/// more constructor, for fixtures those checks would refuse; it is absent from every other build.)
 #[derive(Debug, Clone, PartialEq)]
 pub struct OperatorOffer {
     network: OperatorText,
@@ -260,6 +261,54 @@ impl OperatorOffer {
             pay_to: self.pay_to.into_exposed(),
             max_timeout_seconds: self.max_timeout_seconds,
             extra: self.extra.map(Value::Object),
+        }
+    }
+
+    pub fn network(&self) -> &OperatorText {
+        &self.network
+    }
+
+    pub fn asset(&self) -> &OperatorText {
+        &self.asset
+    }
+
+    pub fn pay_to(&self) -> &OperatorText {
+        &self.pay_to
+    }
+
+    /// The price in the asset's atomic units, as configured: digits only, so it prints as is.
+    pub fn amount(&self) -> &str {
+        &self.amount
+    }
+
+    pub fn max_timeout_seconds(&self) -> u64 {
+        self.max_timeout_seconds
+    }
+
+    /// The transfer method or payment flow this option names that the gateway does not run, judged
+    /// on the option exactly as it will go on the wire. See
+    /// [`PaymentRequirements::unsupported_transfer`] for the policy.
+    pub fn unsupported_transfer(&self) -> Option<UnsupportedTransfer> {
+        self.clone().into_wire().unsupported_transfer()
+    }
+
+    /// A test fixture's wire option as an offer, field for field. Panics on what an offer cannot
+    /// hold — a scheme other than `exact`, an `extra` that is not an object — rather than coercing
+    /// it, so a fixture that depended on either fails loudly instead of testing something else.
+    #[cfg(test)]
+    pub(crate) fn from_wire(wire: PaymentRequirements) -> Self {
+        assert_eq!(wire.scheme, SCHEME_EXACT, "an offer is always `exact`: {wire:?}");
+        let extra = wire.extra.map(|extra| match extra {
+            Value::Object(map) => map,
+            other => panic!("an offer's extra is an object, not {other}"),
+        });
+        Self {
+            network: OperatorText::new(wire.network),
+            asset: OperatorText::new(wire.asset),
+            pay_to: OperatorText::new(wire.pay_to),
+            amount: wire.amount,
+            max_timeout_seconds: wire.max_timeout_seconds,
+            extra,
         }
     }
 }
@@ -318,7 +367,7 @@ pub fn validated_option(
     // The transfer policy is the wire type's, so it is judged on the option a client would be
     // offered.
     if let Some(UnsupportedTransfer { key, value, supported }) =
-        offer.clone().into_wire().unsupported_transfer()
+        offer.unsupported_transfer()
     {
         // `value` is the configured JSON, whose own escaping leaves U+2028 and the bidi characters
         // raw, and this defect is printed at startup.
