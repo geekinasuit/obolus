@@ -2051,8 +2051,10 @@ mod tests {
         let tame_refused = check_arming(&[req(&tame), req(ETH_MAINNET)], &[]).unwrap_err().to_string();
         assert_eq!(refused.matches('\n').count(), tame_refused.matches('\n').count(), "{refused:?}");
 
-        // The mismatch, with the forger both named by the value and among the unproven ids, so the
-        // prescription's several-ids branch renders it too. Its message has no newline of its own.
+        // The mismatch, twice: the forger named by the value but not advertised, then advertised and
+        // unproven beside another, so the prescription's several-ids branch renders it. (It cannot
+        // be named as already testnet: only allowlisted ASCII ids are.) The mismatch message has no
+        // newline of its own.
         for (offers, armed) in [
             (vec![req(BASE_MAINNET)], vec![forger.clone()]),
             (vec![req(LINE_FORGER), req(ETH_MAINNET)], vec![OperatorText::new(BASE_MAINNET)]),

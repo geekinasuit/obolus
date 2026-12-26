@@ -246,8 +246,9 @@ pub struct Gateway<F: Facilitator> {
 
 impl<F: Facilitator> Gateway<F> {
     /// Build a gateway advertising `requirements` for `resource`. Fails if the list is empty, if two
-    /// entries share a `(scheme, network)`, or if one is not `exact` or names a transfer method or
-    /// payment flow this gateway does not run — see [`GatewayError`].
+    /// entries share a `(scheme, network)`, or if one names a transfer method or payment flow this
+    /// gateway does not run, or leaves no time to serve — see [`GatewayError`]. Every option is
+    /// `exact`, the only scheme this gateway runs, by the type of what it is built from.
     ///
     /// `resource` has no default: it is the address a payer is told they are paying for, and only
     /// the caller knows where this gateway can be reached.
@@ -2066,6 +2067,15 @@ mod tests {
             on_forger(requirements()),
             on_forger(PaymentRequirements { asset: "0xOTHER-ASSET-NOT-REAL".to_string(), ..requirements() }),
         ];
+        // The same network spelled differently, so the refusal prints both spellings.
+        let respelled = vec![
+            on_forger(requirements()),
+            PaymentRequirements {
+                network: forger.replacen("solana", "SOLANA", 1),
+                asset: "0xOTHER-ASSET-NOT-REAL".to_string(),
+                ..requirements()
+            },
+        ];
         let transfer = vec![on_forger(PaymentRequirements {
             extra: Some(serde_json::json!({ "paymentFlow": "upfront" })),
             ..requirements()
@@ -2074,7 +2084,7 @@ mod tests {
             max_timeout_seconds: SETTLE_RESERVE_SECS,
             ..requirements()
         })];
-        for options in [duplicate, transfer, window] {
+        for options in [duplicate, respelled, transfer, window] {
             let err = Gateway::new(
                 FakeFacilitator::accepting(),
                 one_backend(FakeUpstream::streaming()),

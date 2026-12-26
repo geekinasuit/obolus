@@ -238,6 +238,10 @@ const EVM_NAMESPACE: &str = "eip155:";
 ///
 /// Built only by [`validated_option`], so holding one means its checks passed. (Unit tests have one
 /// more constructor, for fixtures those checks would refuse; it is absent from every other build.)
+///
+/// It has no scheme: it goes on the wire as `exact`, the only scheme this gateway runs, and nothing
+/// downstream refuses another one. A scheme field, or a public constructor that could set one,
+/// needs that refusal restored in [`Gateway::new`](crate::gateway::Gateway::new) first.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OperatorOffer {
     network: OperatorText,
