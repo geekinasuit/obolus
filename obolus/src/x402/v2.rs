@@ -231,7 +231,8 @@ impl PaymentRequirements {
     /// Held twice: the configuration check reports it against the entry or variable it came from,
     /// and [`crate::gateway::Gateway::new`] refuses it for a caller that builds options directly.
     /// Only `exact`'s defaults are known here, so this cannot judge an option of another scheme that
-    /// names no method; `Gateway::new` refuses every scheme but `exact` for that reason.
+    /// names no method. No such option reaches a gateway: `Gateway::new` takes
+    /// [`crate::config::OperatorOffer`]s, which have no scheme and always go on the wire as `exact`.
     pub fn unsupported_transfer(&self) -> Option<UnsupportedTransfer> {
         let named = |key: &str| self.extra.as_ref().and_then(|extra| extra.get(key));
         if let Some(flow) = named(EXTRA_PAYMENT_FLOW) {

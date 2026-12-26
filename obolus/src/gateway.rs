@@ -85,7 +85,8 @@ use axum::{Json, Router};
 use crate::access::{bearer_token, not_honoured_line, TokenPath};
 use crate::backends::{Backend, Backends, Kind, RouteError};
 use crate::facilitator::{Facilitator, FacilitatorError};
-use crate::operator_text::EscapedProse;
+use crate::config::OperatorOffer;
+use crate::operator_text::{EscapedProse, OperatorText};
 use crate::pricing::{estimated_input_tokens, model_rate, PriceContext, PriceDeterminer, StaticPrice};
 use crate::request::{MaxTokens, RequestShape};
 use crate::telemetry::{bounded_model, AccessPath, NoTelemetry, Offer, Outcome, Recorder, Telemetry, Trace};
@@ -116,22 +117,12 @@ pub enum GatewayError {
     /// means *distinct networks*, and a configuration that says otherwise is refused rather than
     /// served on an assumption.
     #[error("duplicate payment option: {}", duplicate_detail(.scheme, .network, .other))]
-    DuplicateOption { scheme: String, network: String, other: String },
-
-    /// An option is for a scheme other than `exact`, the only one this gateway runs. Another scheme
-    /// brings its own transfer methods and defaults (EVM `upto` defaults to `permit2`), none of which
-    /// the transfer checks here know, so an option naming none would pass them unexamined.
-    #[error(
-        "payment option for network {network:?} uses scheme {scheme:?}, but obolus runs only \
-         {exact:?}",
-        exact = x402::SCHEME_EXACT
-    )]
-    UnsupportedScheme { scheme: String, network: String },
+    DuplicateOption { scheme: String, network: OperatorText, other: OperatorText },
 
     /// An option names a transfer method or payment flow this gateway does not run. It would still
     /// verify, serve and settle, whatever the option promised, so the option is refused instead.
     #[error("payment option for network {network:?}: {refusal}")]
-    UnsupportedTransfer { network: String, refusal: UnsupportedTransfer },
+    UnsupportedTransfer { network: OperatorText, refusal: UnsupportedTransfer },
 
     /// An option's payment window is no longer than [`SETTLE_RESERVE_SECS`], so no upstream would
     /// get any time to answer and every paid request would fail.
@@ -142,7 +133,7 @@ pub enum GatewayError {
          {reserve}",
         reserve = SETTLE_RESERVE_SECS
     )]
-    WindowTooShort { network: String, max_timeout_seconds: u64 },
+    WindowTooShort { network: OperatorText, max_timeout_seconds: u64 },
 }
 
 /// Do two configured network ids name the same network, for [`Gateway::new`]'s uniqueness check?
@@ -169,13 +160,13 @@ fn same_network(a: &str, b: &str) -> bool {
 
 /// The body of a [`GatewayError::DuplicateOption`] message: one network when the entries are spelled
 /// alike, both when they are not, with what made them the same.
-fn duplicate_detail(scheme: &str, network: &str, other: &str) -> String {
+fn duplicate_detail(scheme: &str, network: &OperatorText, other: &OperatorText) -> String {
     let rule = "obolus advertises at most one option per (scheme, network)";
     if network == other {
         return format!("two entries share (scheme, network) = ({scheme:?}, {network:?}); {rule}");
     }
     // `same_network` folds case only before a ':', so a pair with no ':' differs in whitespace alone.
-    let difference = if network.contains(':') {
+    let difference = if network.expose().contains(':') {
         "differ only in surrounding whitespace or in letter case before the first ':'. A CAIP-2 \
          namespace is lowercase and an id has no surrounding whitespace, so a client following \
          CAIP-2 sends at most one of them"
@@ -255,8 +246,9 @@ pub struct Gateway<F: Facilitator> {
 
 impl<F: Facilitator> Gateway<F> {
     /// Build a gateway advertising `requirements` for `resource`. Fails if the list is empty, if two
-    /// entries share a `(scheme, network)`, or if one is not `exact` or names a transfer method or
-    /// payment flow this gateway does not run — see [`GatewayError`].
+    /// entries share a `(scheme, network)`, or if one names a transfer method or payment flow this
+    /// gateway does not run, or leaves no time to serve — see [`GatewayError`]. Every option is
+    /// `exact`, the only scheme this gateway runs, by the type of what it is built from.
     ///
     /// `resource` has no default: it is the address a payer is told they are paying for, and only
     /// the caller knows where this gateway can be reached.
@@ -280,38 +272,36 @@ impl<F: Facilitator> Gateway<F> {
         resource: ResourceInfo,
         requirements: ArmedRequirements,
     ) -> Result<Self, GatewayError> {
-        let requirements = requirements.into_requirements();
-        if requirements.is_empty() {
+        // Checked as offers, so every refusal below holds the operator's network as operator text,
+        // and only then put on the wire. Every offer is `exact` by construction, the only scheme
+        // this gateway runs, so there is no scheme left to refuse here.
+        let offers = requirements.into_offers();
+        if offers.is_empty() {
             return Err(GatewayError::NoPaymentOptions);
         }
-        for (i, a) in requirements.iter().enumerate() {
-            for b in &requirements[i + 1..] {
-                if a.scheme == b.scheme && same_network(&a.network, &b.network) {
+        for (i, a) in offers.iter().enumerate() {
+            for b in &offers[i + 1..] {
+                if same_network(a.network().expose(), b.network().expose()) {
                     return Err(GatewayError::DuplicateOption {
-                        scheme: a.scheme.clone(),
-                        network: a.network.clone(),
-                        other: b.network.clone(),
+                        scheme: x402::SCHEME_EXACT.to_string(),
+                        network: a.network().clone(),
+                        other: b.network().clone(),
                     });
                 }
             }
         }
-        for option in &requirements {
-            if option.scheme != x402::SCHEME_EXACT {
-                return Err(GatewayError::UnsupportedScheme {
-                    scheme: option.scheme.clone(),
-                    network: option.network.clone(),
-                });
-            }
+        for option in &offers {
             if let Some(refusal) = option.unsupported_transfer() {
-                return Err(GatewayError::UnsupportedTransfer { network: option.network.clone(), refusal });
+                return Err(GatewayError::UnsupportedTransfer { network: option.network().clone(), refusal });
             }
-            if option.max_timeout_seconds <= SETTLE_RESERVE_SECS {
+            if option.max_timeout_seconds() <= SETTLE_RESERVE_SECS {
                 return Err(GatewayError::WindowTooShort {
-                    network: option.network.clone(),
-                    max_timeout_seconds: option.max_timeout_seconds,
+                    network: option.network().clone(),
+                    max_timeout_seconds: option.max_timeout_seconds(),
                 });
             }
         }
+        let requirements = offers.into_iter().map(OperatorOffer::into_wire).collect();
         Ok(Self {
             facilitator,
             backends,
@@ -1098,13 +1088,15 @@ mod tests {
     /// are about; the guard's own behaviour is `arming.rs`'s to test. Duplicate entries are kept
     /// (`new` is what rejects them) and named once.
     fn armed(reqs: Vec<PaymentRequirements>) -> ArmedRequirements {
-        let mut unproven: Vec<String> = Vec::new();
-        for r in &reqs {
-            if !is_provably_testnet(&r.network) && !unproven.contains(&r.network) {
-                unproven.push(r.network.clone());
+        let offers: Vec<OperatorOffer> = reqs.into_iter().map(OperatorOffer::from_wire).collect();
+        let mut unproven: Vec<OperatorText> = Vec::new();
+        for offer in &offers {
+            let network = offer.network();
+            if !is_provably_testnet(network.expose()) && !unproven.contains(network) {
+                unproven.push(network.clone());
             }
         }
-        check_arming(&reqs, &unproven).expect("arming every unproven fixture network by name")
+        check_arming(&offers, &unproven).expect("arming every unproven fixture network by name")
     }
 
     /// The wired router plus a handle on what the facilitator was actually asked to do.
@@ -1989,8 +1981,8 @@ mod tests {
                 err,
                 GatewayError::DuplicateOption {
                     scheme: SCHEME_EXACT.to_string(),
-                    network: first.to_string(),
-                    other: second.to_string(),
+                    network: OperatorText::new(first),
+                    other: OperatorText::new(second),
                 },
             );
         }
@@ -2066,6 +2058,48 @@ mod tests {
     }
 
     #[test]
+    fn no_construction_refusal_prints_a_network_raw() {
+        // One character of each kind `can_rewrite_a_line` matches: C0, C1, the line and paragraph
+        // separators, bidirectional formatting. None of these messages has a line break of its own.
+        let forger = "solana:\nx\r\u{1b}[2J\u{85}\u{2028}\u{2029}\u{202E}\u{2066}\u{061C}";
+        let on_forger = |r: PaymentRequirements| PaymentRequirements { network: forger.to_string(), ..r };
+        let duplicate = vec![
+            on_forger(requirements()),
+            on_forger(PaymentRequirements { asset: "0xOTHER-ASSET-NOT-REAL".to_string(), ..requirements() }),
+        ];
+        // The same network spelled differently, so the refusal prints both spellings.
+        let respelled = vec![
+            on_forger(requirements()),
+            PaymentRequirements {
+                network: forger.replacen("solana", "SOLANA", 1),
+                asset: "0xOTHER-ASSET-NOT-REAL".to_string(),
+                ..requirements()
+            },
+        ];
+        let transfer = vec![on_forger(PaymentRequirements {
+            extra: Some(serde_json::json!({ "paymentFlow": "upfront" })),
+            ..requirements()
+        })];
+        let window = vec![on_forger(PaymentRequirements {
+            max_timeout_seconds: SETTLE_RESERVE_SECS,
+            ..requirements()
+        })];
+        for options in [duplicate, respelled, transfer, window] {
+            let err = Gateway::new(
+                FakeFacilitator::accepting(),
+                one_backend(FakeUpstream::streaming()),
+                resource(),
+                armed(options),
+            )
+            .err()
+            .expect("each set is refused");
+            let message = err.to_string();
+            let raw: Vec<char> = message.chars().filter(|&c| crate::arming::can_rewrite_a_line(c)).collect();
+            assert!(raw.is_empty(), "{raw:?} printed raw by {err:?}: {message:?}");
+        }
+    }
+
+    #[test]
     fn construction_refuses_an_option_naming_a_flow_or_method_this_gateway_does_not_run() {
         // The configuration doors refuse these too, but a caller building options directly never
         // passes through them. An option promising `upfront` would still be verified, served and
@@ -2107,27 +2141,6 @@ mod tests {
             armed(vec![authorization]),
         );
         assert!(built.is_ok(), "the flow obolus runs is accepted");
-    }
-
-    #[test]
-    fn construction_refuses_a_scheme_other_than_exact_even_naming_no_method() {
-        // EVM `upto` resolves an unnamed method to `permit2` in the reference; the transfer checks
-        // know no `upto` default, so only the scheme itself can stop it.
-        let upto = PaymentRequirements { scheme: "upto".to_string(), ..requirements() };
-        assert_eq!(upto.unsupported_transfer(), None, "names no method, so passes that check");
-        let err = Gateway::new(
-            FakeFacilitator::accepting(),
-            one_backend(FakeUpstream::streaming()),
-            resource(),
-            armed(vec![upto]),
-        )
-        .err()
-        .expect("a non-exact scheme must be refused");
-        assert!(
-            matches!(&err, GatewayError::UnsupportedScheme { scheme, .. } if scheme == "upto"),
-            "got {err:?}"
-        );
-        assert!(err.to_string().contains("obolus runs only \"exact\""), "{err}");
     }
 
     // ---- the access branch (#33) ----
