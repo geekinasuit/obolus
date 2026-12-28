@@ -91,7 +91,7 @@ use crate::pricing::{estimated_input_tokens, model_rate, PriceContext, PriceDete
 use crate::request::{MaxTokens, RequestShape};
 use crate::telemetry::{bounded_model, AccessPath, NoTelemetry, Offer, Outcome, Recorder, Telemetry, Trace};
 use crate::upstream::{Upstream, UpstreamResponse};
-use crate::arming::{legible, ArmedRequirements};
+use crate::arming::{client_text, legible, ArmedRequirements};
 use crate::x402::{
     self, PaymentPayload, PaymentRequired, PaymentRequirements, ResourceInfo, SettlementReceipt,
     UnsupportedTransfer,
@@ -734,17 +734,22 @@ async fn paid_completion<F: Facilitator>(
                  quotes from the exact request body bytes, so a body that differs from the one \
                  first challenged is priced anew; pay the amount this challenge quotes, and resend \
                  this body unchanged",
-                accepted.amount, current.amount, current.network,
+                client_text(&accepted.amount),
+                current.amount,
+                OperatorText::new(current.network.clone()),
             ),
             Some(current) => format!(
                 "payment is for {} atomic units, but this resource now costs {} on {}; pay the \
                  amount this challenge quotes",
-                accepted.amount, current.amount, current.network,
+                client_text(&accepted.amount),
+                current.amount,
+                OperatorText::new(current.network.clone()),
             ),
             None => format!(
                 "payment accepts an option ({} on {}) that does not match any payment option this \
                  resource offers; accept one of the options in this challenge exactly as given",
-                accepted.scheme, accepted.network,
+                client_text(&accepted.scheme),
+                client_text(&accepted.network),
             ),
         };
         return (challenge(resource, &priced, Some(error)), Outcome::OptionUnmatched);
@@ -1391,7 +1396,7 @@ mod tests {
             assert_eq!(
                 challenge_error(&body).unwrap(),
                 format!(
-                    "payment accepts an option (exact on {FIXTURE_NETWORK}) that does not match \
+                    "payment accepts an option (\"exact\" on \"{FIXTURE_NETWORK}\") that does not match \
                      any payment option this resource offers; accept one of the options in this \
                      challenge exactly as given"
                 ),
@@ -1456,12 +1461,138 @@ mod tests {
         assert_eq!(
             error,
             format!(
-                "payment is for 900 atomic units, but this resource now costs 1000 on \
-                 {FIXTURE_NETWORK}; pay the amount this challenge quotes"
+                "payment is for \"900\" atomic units, but this resource now costs 1000 on \
+                 \"{FIXTURE_NETWORK}\"; pay the amount this challenge quotes"
             )
         );
         assert_eq!(assert_challenge_headers(&headers, &body).accepts[0].amount, "1000");
         assert_eq!(calls.verifies(), 0);
+    }
+
+    /// The `error` of the 402 a payment accepting `accepted` gets from `app`.
+    async fn re_challenge_reason(app: Router, accepted: PaymentRequirements) -> String {
+        let (status, headers, body) =
+            send(app, completion_request(Some(&x402::encode_payment(&paying(accepted))))).await;
+        assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
+        assert_challenge_headers(&headers, &body);
+        challenge_error(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_unmatched_option_prints_the_clients_scheme_and_network_escaped() {
+        // A look-alike in each, plus a line break and a bidi override: none may reach the reason raw.
+        let scheme = "ex\u{3bf}ct\n";
+        let network = format!("{FIXTURE_NETWORK}\u{435}\u{202E}");
+        let accepted =
+            PaymentRequirements { scheme: scheme.to_string(), network: network.clone(), ..requirements() };
+        let (app, calls) = app_with(FakeFacilitator::accepting(), FakeUpstream::streaming());
+        let error = re_challenge_reason(app, accepted).await;
+        assert_eq!(
+            error,
+            format!(
+                "payment accepts an option (\"ex\\u{{3bf}}ct\\n\" on \
+                 \"{FIXTURE_NETWORK}\\u{{435}}\\u{{202e}}\") that does not match any payment option \
+                 this resource offers; accept one of the options in this challenge exactly as given"
+            )
+        );
+        for raw in ['\u{3bf}', '\u{435}', '\u{202E}', '\n'] {
+            assert!(!error.contains(raw), "{raw:?} reached the reason raw: {error}");
+        }
+        assert_eq!(calls.verifies(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_repriced_payment_prints_the_clients_amount_escaped() {
+        // Nothing checks the amount a payment echoes before the gateway quotes it back: it reaches
+        // the repriced reason as the client wrote it.
+        let accepted = PaymentRequirements { amount: "9\u{435}0\u{202E}".to_string(), ..requirements() };
+        let (app, _) = app_with(FakeFacilitator::accepting(), FakeUpstream::streaming());
+        let error = re_challenge_reason(app, accepted).await;
+        assert_eq!(
+            error,
+            format!(
+                "payment is for \"9\\u{{435}}0\\u{{202e}}\" atomic units, but this resource now costs \
+                 1000 on \"{FIXTURE_NETWORK}\"; pay the amount this challenge quotes"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_repriced_payment_prints_the_operators_network_escaped() {
+        // The network the operator armed, with one character of each kind that can rewrite a line.
+        let forger = "solana:\nx\r\u{1b}[2J\u{85}\u{2028}\u{2029}\u{202E}\u{2066}\u{061C}\u{435}";
+        let offered = PaymentRequirements { network: forger.to_string(), ..requirements() };
+        let gateway = Gateway::new(
+            FakeFacilitator::accepting(),
+            one_backend(FakeUpstream::streaming()),
+            resource(),
+            armed(vec![offered.clone()]),
+        )
+        .unwrap();
+        let app = router(Access::new(gateway, None));
+        let error =
+            re_challenge_reason(app, PaymentRequirements { amount: "900".to_string(), ..offered }).await;
+        assert_eq!(
+            error,
+            format!(
+                "payment is for \"900\" atomic units, but this resource now costs 1000 on {}; pay the \
+                 amount this challenge quotes",
+                legible(forger)
+            )
+        );
+        let escaped = r"solana:\nx\r\u{1b}[2J\u{85}\u{2028}\u{2029}\u{202e}\u{2066}\u{61c}\u{435}";
+        assert!(error.contains(escaped), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_token_priced_repriced_payment_prints_the_clients_amount_escaped() {
+        let (app, calls, _, _) = app_token_priced(vec!["llama3"], None);
+        let (status, _, body) = send(app, token_request(RATED_BODY, Some("1503\u{3bf}"))).await;
+        assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{body}");
+        let error = challenge_error(&body).unwrap();
+        assert!(
+            error.starts_with(&format!(
+                "payment is for \"1503\\u{{3bf}}\" atomic units, but this request costs {RATED_QUOTE} on \
+                 \"{FIXTURE_NETWORK}\": token pricing"
+            )),
+            "{error}"
+        );
+        assert_eq!(calls.verifies(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_re_challenge_reason_quotes_a_bounded_prefix_of_a_long_client_value() {
+        let network = "n".repeat(100_000);
+        let (app, _) = app_with(FakeFacilitator::accepting(), FakeUpstream::streaming());
+        let error = re_challenge_reason(app, PaymentRequirements { network, ..requirements() }).await;
+        let quoted = format!("\"{}\"", "n".repeat(crate::telemetry::MAX_MODEL_BYTES));
+        assert!(error.contains(&format!(" on {quoted})")), "{error}");
+        assert!(error.len() < 1_000, "{} bytes", error.len());
+    }
+
+    #[tokio::test]
+    async fn a_payment_naming_another_flow_has_its_value_printed_escaped() {
+        for (named, shown) in [
+            // A string prints as its text.
+            (json!("upfr\u{3bf}nt"), r#""upfr\u{3bf}nt""#),
+            // Anything else prints as its JSON, still escaped.
+            (json!({ "a": "\u{435}\u{202E}" }), r#""{\"a\":\"\u{435}\u{202e}\"}""#),
+        ] {
+            let accepted = PaymentRequirements {
+                extra: Some(json!({ "paymentFlow": named })),
+                ..requirements()
+            };
+            let (app, calls) = app_with(FakeFacilitator::accepting(), FakeUpstream::streaming());
+            let error = re_challenge_reason(app, accepted).await;
+            assert_eq!(
+                error,
+                format!(
+                    "payment names extra.paymentFlow = {shown}, but this option resolves to \
+                     \"authorization\"; accept the option in this challenge exactly as given"
+                )
+            );
+            assert_eq!(calls.verifies(), 0);
+        }
     }
 
     #[tokio::test]
@@ -3805,8 +3936,8 @@ mod tests {
         assert_eq!(
             error,
             format!(
-                "payment is for 15039 atomic units, but this request costs 15042 on \
-                 {FIXTURE_NETWORK}: token pricing quotes from the exact request body bytes, so a \
+                "payment is for \"15039\" atomic units, but this request costs 15042 on \
+                 \"{FIXTURE_NETWORK}\": token pricing quotes from the exact request body bytes, so a \
                  body that differs from the one first challenged is priced anew; pay the amount \
                  this challenge quotes, and resend this body unchanged"
             )
