@@ -39,6 +39,7 @@
 //! the dead end this crate exists to help someone out of.
 
 use eip3009::{decode_hex_array, Authorization, Eip712Domain};
+use obolus::arming::legible;
 use obolus::operator_text::OperatorText;
 use obolus::x402::{parse_atomic_amount, PaymentPayload, PaymentRequirements};
 use serde_json::Value;
@@ -53,11 +54,12 @@ pub struct ExactPayload {
 // Not `Clone`: two variants carry an `eip3009::Eip3009Error`, which isn't. Nothing needs to clone a
 // refusal — it is produced once and rendered once.
 //
-// The asset, payTo and network that make an offered option unusable are the operator's, so they are
-// held as `OperatorText` and print escaped, non-ASCII included, as the startup output prints every
-// other operator value (#94). `{:?}` would print a Cyrillic e (U+0435) or a U+00A0 literally, and
-// those are what an operator reading a refused value most needs to see. The mismatch variants'
-// `want` is still a `String`: those are request-time messages, and #94 reaches them later.
+// Every value a refusal quotes prints escaped, non-ASCII included, as the startup output prints
+// operator values (#94). `{:?}` escapes only what is unprintable, so it would print a Cyrillic e
+// (U+0435) or a Greek omicron (U+03BF) literally, and those are what a reader comparing a refused
+// value against the expected one most needs to see. A value the operator configured is held as
+// `OperatorText`; one the client sent (a mismatch's `got`) or one that may come from either side
+// (`BadUint`'s `value`) stays a `String` and goes through `legible`.
 #[derive(Debug, PartialEq, thiserror::Error)]
 pub enum VerifyError {
     #[error("payload.{field} is missing")]
@@ -75,7 +77,7 @@ pub enum VerifyError {
     )]
     NumericUint { field: &'static str },
 
-    #[error("payload.{field} is not a decimal uint256: {value:?}")]
+    #[error("payload.{field} is not a decimal uint256: {}", legible(.value))]
     BadUint { field: &'static str, value: String },
 
     #[error("payload.{field} is not valid hex of the expected length: {source}")]
@@ -119,11 +121,11 @@ pub enum VerifyError {
     )]
     MissingTokenDomain { network: OperatorText, key: &'static str },
 
-    #[error("payment names scheme {got:?}; this resource is advertised as {want:?}")]
-    SchemeMismatch { got: String, want: String },
+    #[error("payment names scheme {}; this resource is advertised as {want}", legible(.got))]
+    SchemeMismatch { got: String, want: OperatorText },
 
-    #[error("payment names network {got:?}; this resource is advertised on {want:?}")]
-    NetworkMismatch { got: String, want: String },
+    #[error("payment names network {}; this resource is advertised on {want}", legible(.got))]
+    NetworkMismatch { got: String, want: OperatorText },
 
     /// The authorization pays somebody else. The one rejection that matters most to a seller.
     #[error("authorization pays {got}; this resource is advertised as payable to {want}")]
@@ -311,13 +313,13 @@ pub fn check_terms(
     if accepted.scheme != requirements.scheme {
         return Err(VerifyError::SchemeMismatch {
             got: accepted.scheme.clone(),
-            want: requirements.scheme.clone(),
+            want: OperatorText::new(requirements.scheme.clone()),
         });
     }
     if accepted.network != requirements.network {
         return Err(VerifyError::NetworkMismatch {
             got: accepted.network.clone(),
-            want: requirements.network.clone(),
+            want: OperatorText::new(requirements.network.clone()),
         });
     }
 
@@ -378,9 +380,9 @@ pub fn render_address(address: &[u8; 20]) -> String {
 /// payer is to have any way of finding a `name`/`version` mismatch.
 pub fn render_domain(domain: &Eip712Domain) -> String {
     format!(
-        "name={:?} version={:?} chainId={} verifyingContract={}",
-        domain.name,
-        domain.version,
+        "name={} version={} chainId={} verifyingContract={}",
+        legible(&domain.name),
+        legible(&domain.version),
         domain.chain_id,
         render_address(&domain.verifying_contract)
     )
@@ -789,6 +791,64 @@ mod decode_tests {
         for message in [unusable, missing] {
             assert!(message.contains(r"\u{435}"), "not escaped; got:\n{message}");
             assert!(!message.contains('\u{435}'), "printed literally; got:\n{message}");
+        }
+    }
+
+    /// A mismatch prints both sides escaped, so a client whose value differs from the advertised one
+    /// only by a look-alike character sees two different strings rather than two identical ones.
+    ///
+    /// The confusable goes on one side at a time, a different character on each, so a message that
+    /// escapes only `got` or only `want` fails.
+    #[test]
+    fn a_mismatch_prints_both_sides_non_ascii_escaped() {
+        let mismatches = |got: &str, want: &str| {
+            [
+                VerifyError::SchemeMismatch {
+                    got: got.to_string(),
+                    want: OperatorText::new(want),
+                }
+                .to_string(),
+                VerifyError::NetworkMismatch {
+                    got: got.to_string(),
+                    want: OperatorText::new(want),
+                }
+                .to_string(),
+            ]
+        };
+        for (got, want, escaped, raw) in [
+            ("exact\u{435}", "exact", r"\u{435}", '\u{435}'),
+            ("exact", "exact\u{3bf}", r"\u{3bf}", '\u{3bf}'),
+        ] {
+            for message in mismatches(got, want) {
+                assert!(message.contains(escaped), "not escaped; got:\n{message}");
+                assert!(!message.contains(raw), "printed literally; got:\n{message}");
+            }
+        }
+    }
+
+    /// A malformed amount can be the operator's (`check_terms` parses the advertised price) or the
+    /// client's (a payload field), and prints escaped either way.
+    #[test]
+    fn a_malformed_uint_prints_non_ascii_escaped() {
+        let message =
+            VerifyError::BadUint { field: "amount", value: "10000\u{435}".to_string() }.to_string();
+        assert!(message.contains(r"\u{435}"), "not escaped; got:\n{message}");
+        assert!(!message.contains('\u{435}'), "printed literally; got:\n{message}");
+    }
+
+    /// The token domain a rejection names prints its name and version escaped: they come from the
+    /// advertised `extra`, and a look-alike in either is exactly the mismatch a payer is looking for.
+    #[test]
+    fn a_rendered_domain_prints_name_and_version_non_ascii_escaped() {
+        let rendered = render_domain(&Eip712Domain {
+            name: "USD Coin\u{435}".to_string(),
+            version: "2\u{3bf}".to_string(),
+            chain_id: 84532,
+            verifying_contract: [0; 20],
+        });
+        for (escaped, raw) in [(r"\u{435}", '\u{435}'), (r"\u{3bf}", '\u{3bf}')] {
+            assert!(rendered.contains(escaped), "not escaped; got:\n{rendered}");
+            assert!(!rendered.contains(raw), "printed literally; got:\n{rendered}");
         }
     }
 }
