@@ -1277,6 +1277,22 @@ fn the_startup_banner_names_the_advertised_eip712_token_domain() {
     run.must_say(&format!("EIP-712 token domain on \"{TESTNET}\" ->"));
 }
 
+/// The banner prints the token domain's name and version escaped, non-ASCII included (#94).
+///
+/// They come from the operator's `extra`, and a look-alike in either is a domain that fails only at
+/// a real settle — the banner is the one place an operator can see it first. A different character
+/// in each field, so a banner that escapes only one of them fails.
+#[test]
+fn the_startup_banner_prints_a_non_ascii_token_domain_escaped() {
+    let extra = format!(r#"{{"name":"USD Coin{}","version":"7{}"}}"#, '\u{435}', '\u{3bf}');
+    let run = run(&[("OBOLUS_EXTRA", extra.as_str())]);
+
+    run.must_have_got_past_startup();
+    run.must_say(r#"name="USD Coin\u{435}" version="7\u{3bf}""#);
+    run.must_not_say("\u{435}");
+    run.must_not_say("\u{3bf}");
+}
+
 /// An EVM network with no token domain to advertise refuses to start, in every verification mode.
 ///
 /// Not only a verification concern: a conforming client cannot build the EIP-712 domain without

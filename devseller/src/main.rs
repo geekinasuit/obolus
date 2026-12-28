@@ -48,7 +48,7 @@ mod verify;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use obolus::arming::{check_arming, RedactedUrl, PLACEHOLDER_NETWORK};
+use obolus::arming::{check_arming, legible, RedactedUrl, PLACEHOLDER_NETWORK};
 use obolus::backends::{Backends, Kind};
 use obolus::config::{
     parse_accepts, parse_extra, refuse_non_utf8_vars, select_description, select_max_output_tokens,
@@ -519,13 +519,13 @@ async fn main() -> anyhow::Result<()> {
             let domain =
                 verify::domain_for(&as_offered(offer)).expect("checked in the guard block above");
             eprintln!(
-                "obolus-devseller: EIP-712 token domain on {} -> name={:?} version={:?} (from the \
+                "obolus-devseller: EIP-712 token domain on {} -> name={} version={} (from the \
                  advertised extra; a client signs under the same, so this seller cannot tell \
                  whether it is right for the token contract — a wrong one fails only at a real \
                  settle)",
                 offer.network(),
-                domain.name,
-                domain.version
+                legible(&domain.name),
+                legible(&domain.version)
             );
         }
     }
