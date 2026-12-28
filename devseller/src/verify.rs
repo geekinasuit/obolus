@@ -794,8 +794,10 @@ mod decode_tests {
         }
     }
 
-    /// A mismatch prints both sides escaped, so a client whose value differs from the advertised one
-    /// only by a look-alike character sees two different strings rather than two identical ones.
+    /// A mismatch prints both sides escaped, so a reader comparing a value with the advertised
+    /// one sees two different strings, not two identical ones, when they differ only by a look-alike.
+    /// Through the gateway a client never sees this text: `accepted_for` matches the whole option
+    /// before the facilitator runs. The facilitator judges what it is handed regardless.
     ///
     /// The confusable goes on one side at a time, a different character on each, so a message that
     /// escapes only `got` or only `want` fails.
