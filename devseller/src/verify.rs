@@ -769,4 +769,26 @@ mod decode_tests {
             );
         }
     }
+
+    /// The two network-carrying refusals print the network escaped, non-ASCII included (#94).
+    ///
+    /// `tests/guards.rs` pins the asset and payTo variants through the binary. These two cannot be
+    /// reached that way with a confusable: the arming guard refuses such a network before any
+    /// verifier runs, and `MissingTokenDomain` is only built once `chain_id_of` has parsed the
+    /// network as `eip155:<digits>`. So the message is checked here, where reverting either field to
+    /// `{:?}` would print U+0435 literally and fail.
+    #[test]
+    fn a_network_in_a_refusal_prints_non_ascii_escaped() {
+        let confusable = "eip155:8453\u{435}";
+        let unusable = chain_id_of(confusable).expect_err("not a chain id").to_string();
+        let missing = VerifyError::MissingTokenDomain {
+            network: OperatorText::new(confusable),
+            key: "name",
+        }
+        .to_string();
+        for message in [unusable, missing] {
+            assert!(message.contains(r"\u{435}"), "not escaped; got:\n{message}");
+            assert!(!message.contains('\u{435}'), "printed literally; got:\n{message}");
+        }
+    }
 }
