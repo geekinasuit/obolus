@@ -1225,6 +1225,9 @@ fn the_startup_banner_names_the_advertised_eip712_token_domain() {
     run.must_say("EIP-712 token domain");
     run.must_say(r#"name="USD Coin" version="7""#);
     run.must_say("from the advertised extra");
+    // The network is operator text, and prints as every other operator value on the banner does:
+    // quoted and escaped (#94). Unquoted, it was the one value here printed raw.
+    run.must_say(&format!("EIP-712 token domain on \"{TESTNET}\" ->"));
 }
 
 /// An EVM network with no token domain to advertise refuses to start, in every verification mode.

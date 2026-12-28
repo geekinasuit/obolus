@@ -48,7 +48,7 @@ mod verify;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use obolus::arming::{check_arming, legible, RedactedUrl, PLACEHOLDER_NETWORK};
+use obolus::arming::{check_arming, RedactedUrl, PLACEHOLDER_NETWORK};
 use obolus::backends::{Backends, Kind};
 use obolus::config::{
     parse_accepts, parse_extra, refuse_non_utf8_vars, select_description, select_max_output_tokens,
@@ -193,25 +193,33 @@ fn env_or(key: &str, default: &str) -> anyhow::Result<String> {
 /// stopping at the first. Empty when every option passes.
 ///
 /// The position is what locates an option in an `OBOLUS_ACCEPTS` array: several entries can share
-/// a network, and `PaymentRequirements` carries no other printed field to find one by.
+/// a network, and the network is the only identifying field the line prints. It prints as
+/// [`OperatorText`] does, escaped (#94).
 fn offenders<E: std::fmt::Display>(
-    requirements: &[PaymentRequirements],
-    check: impl Fn(&PaymentRequirements) -> Result<(), E>,
+    offers: &[OperatorOffer],
+    check: impl Fn(&OperatorOffer) -> Result<(), E>,
 ) -> Vec<String> {
-    requirements
+    offers
         .iter()
         .enumerate()
-        .filter_map(|(index, r)| {
-            check(r).err().map(|e| {
+        .filter_map(|(index, offer)| {
+            check(offer).err().map(|e| {
                 format!(
                     "\n  · option {} of {} (network {}): {e}",
                     index + 1,
-                    requirements.len(),
-                    legible(&r.network)
+                    offers.len(),
+                    offer.network()
                 )
             })
         })
         .collect()
+}
+
+/// The option as a client is offered it, for the offline verifier, which judges an option in that
+/// form at request time too. Built fresh for each check rather than kept beside the offers, so the
+/// guards hold one copy of the option set and every name they print is the offer's escaped one.
+fn as_offered(offer: &OperatorOffer) -> PaymentRequirements {
+    offer.clone().into_wire()
 }
 
 #[tokio::main]
@@ -320,11 +328,6 @@ async fn main() -> anyhow::Result<()> {
             e => anyhow::anyhow!("payment configuration: {e}"),
         })?],
     };
-    // The guards below read the wire form, as the verifier they share takes it; the arming check and
-    // the gateway take the offers. Both come from `offers` and neither is changed afterwards.
-    let requirements: Vec<PaymentRequirements> =
-        offers.iter().cloned().map(OperatorOffer::into_wire).collect();
-
     // ---- guards, all of them before anything is advertised -----------------------------------
     //
     // Same ordering rule as `obolus`'s: a refused configuration must never first tell the operator
@@ -361,9 +364,9 @@ async fn main() -> anyhow::Result<()> {
     // ...and separately, the placeholder, which the check above ADMITS through a clause of its own
     // (`obolus::arming::is_provably_testnet`). Two directions, two guards: deleting either one
     // leaves a startup this binary must not have.
-    let placeholders: Vec<&PaymentRequirements> =
-        requirements.iter().filter(|r| r.network == PLACEHOLDER_NETWORK).collect();
-    if !placeholders.is_empty() {
+    let placeholders =
+        offers.iter().filter(|o| o.network().expose() == PLACEHOLDER_NETWORK).count();
+    if placeholders > 0 {
         anyhow::bail!(
             "refusing to start on the built-in placeholder network {PLACEHOLDER_NETWORK:?} \
              ({} of {} advertised option(s)). Obolus invented that id precisely so no chain could \
@@ -373,8 +376,8 @@ async fn main() -> anyhow::Result<()> {
              carries no \"eip155:<chain-id>\" from which to build an EIP-712 domain. A test \
              harness that came up in this state would pass and fail for reasons unrelated to what \
              it is testing. Set OBOLUS_NETWORK to a testnet CAIP-2 id such as \"eip155:84532\".",
-            placeholders.len(),
-            requirements.len()
+            placeholders,
+            offers.len()
         );
     }
 
@@ -394,11 +397,11 @@ async fn main() -> anyhow::Result<()> {
     // prints is a census, not the position of the first one found. The census is per guard: an
     // array that also fails the verify-mode guard below is told about that on the next start.
     let via_accepts = std::env::var("OBOLUS_ACCEPTS").is_ok();
-    let unpayable_recipients = offenders(&requirements, |r| {
-        if verify::chain_id_of(&r.network).is_err() {
+    let unpayable_recipients = offenders(&offers, |o| {
+        if verify::chain_id_of(o.network().expose()).is_err() {
             return Ok(());
         }
-        verify::pay_to_of(r).map(|_| ())
+        verify::pay_to_of(&as_offered(o)).map(|_| ())
     });
     if !unpayable_recipients.is_empty() {
         // The remedy has to match the door the operator actually used. The two are mutually
@@ -420,7 +423,7 @@ async fn main() -> anyhow::Result<()> {
              paid exercises nothing, and the client author debugging it sees their own signing \
              code fail.",
             unpayable_recipients.len(),
-            requirements.len(),
+            offers.len(),
             unpayable_recipients.join("")
         );
     }
@@ -434,9 +437,8 @@ async fn main() -> anyhow::Result<()> {
     // After the shape check rather than beside its sibling: an EVM option carrying this value
     // reaches the refusal that knows about EIP-3009 and about which configuration door was used,
     // which is the more useful of the two. This is the backstop for what that one cannot see.
-    let unpayable: Vec<&PaymentRequirements> =
-        requirements.iter().filter(|r| r.pay_to == PLACEHOLDER_PAY_TO).collect();
-    if !unpayable.is_empty() {
+    let unpayable = offers.iter().filter(|o| o.pay_to().expose() == PLACEHOLDER_PAY_TO).count();
+    if unpayable > 0 {
         anyhow::bail!(
             "refusing to start on the built-in placeholder recipient {PLACEHOLDER_PAY_TO:?} \
              ({} of {} advertised option(s)). It names no recipient on any chain, so a client that \
@@ -444,8 +446,8 @@ async fn main() -> anyhow::Result<()> {
              OBOLUS_DEV_VERIFY=accept it would be served and handed a successful receipt, which is \
              a green run against a sentinel. Set OBOLUS_PAY_TO to a recipient on that network, or \
              give the entry's \"payTo\" key one if you are configuring through OBOLUS_ACCEPTS.",
-            unpayable.len(),
-            requirements.len()
+            unpayable,
+            offers.len()
         );
     }
 
@@ -454,7 +456,7 @@ async fn main() -> anyhow::Result<()> {
     // client author as "my signing is broken" rather than "the seller is misconfigured".
     // Every offender is named, for the reason the recipient guard above gives.
     if dev.verify == VerifyMode::Verify {
-        let unverifiable = offenders(&requirements, |r| verify::domain_for(r).map(|_| ()));
+        let unverifiable = offenders(&offers, |o| verify::domain_for(&as_offered(o)).map(|_| ()));
         if !unverifiable.is_empty() {
             anyhow::bail!(
                 "{} of {} advertised option(s) cannot be verified:{}\nOBOLUS_DEV_VERIFY=verify \
@@ -463,7 +465,7 @@ async fn main() -> anyhow::Result<()> {
                  Fix each such option, or set OBOLUS_DEV_VERIFY=accept to serve without inspecting \
                  payments.",
                 unverifiable.len(),
-                requirements.len(),
+                offers.len(),
                 unverifiable.join("")
             );
         }
@@ -513,14 +515,17 @@ async fn main() -> anyhow::Result<()> {
     if dev.verify == VerifyMode::Verify {
         // The domain each option is verified under — the one it advertises. Printed, with what it
         // cannot establish, because a wrong one passes here and fails only at a real settle.
-        for r in &requirements {
-            let domain = verify::domain_for(r).expect("checked in the guard block above");
+        for offer in &offers {
+            let domain =
+                verify::domain_for(&as_offered(offer)).expect("checked in the guard block above");
             eprintln!(
                 "obolus-devseller: EIP-712 token domain on {} -> name={:?} version={:?} (from the \
                  advertised extra; a client signs under the same, so this seller cannot tell \
                  whether it is right for the token contract — a wrong one fails only at a real \
                  settle)",
-                r.network, domain.name, domain.version
+                offer.network(),
+                domain.name,
+                domain.version
             );
         }
     }
@@ -543,8 +548,7 @@ async fn main() -> anyhow::Result<()> {
     // and fails if the call moves past the banner.
     //
     // `new` takes the arming guard's witness, which holds its own copy of the option set; the
-    // banner below reports `requirements`. Neither is mutated after the guard ran, so they cannot
-    // drift.
+    // banner below reports `offers`. Neither is mutated after the guard ran, so they cannot drift.
     // The gateway routes over a registry; devseller has exactly one upstream (canned, or the origin
     // OBOLUS_UPSTREAM_URL names), so it wraps it as a one-backend catch-all that serves every model.
     let backends = Arc::new(Backends::single(
@@ -567,15 +571,15 @@ async fn main() -> anyhow::Result<()> {
          {cap}, or it is refused with a 400 before it is quoted",
         cap = gateway.max_output_tokens()
     );
-    eprintln!("obolus-devseller: advertising {} payment option(s):", requirements.len());
-    // Operator values quoted and escaped, as the gateway prints them (#16).
-    for r in &requirements {
+    eprintln!("obolus-devseller: advertising {} payment option(s):", offers.len());
+    // Operator values quoted and escaped, as the gateway prints them (#16, #94).
+    for offer in &offers {
         eprintln!(
             "obolus-devseller:   - network {} / asset {} / pay-to {} / {} atomic units",
-            legible(&r.network),
-            legible(&r.asset),
-            legible(&r.pay_to),
-            r.amount
+            offer.network(),
+            offer.asset(),
+            offer.pay_to(),
+            offer.amount()
         );
     }
 
