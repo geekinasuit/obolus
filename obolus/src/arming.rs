@@ -166,8 +166,8 @@ fn is_placeholder_variant(network: &str) -> bool {
 ///
 /// `{:?}` does only half the job. The quotes are load-bearing — they are what makes a trailing space
 /// legible at all — but `Debug for str` escapes via `escape_debug`, which leaves *printable*
-/// non-ASCII alone, rendering U+00A0 as an ordinary space and Cyrillic 'е' (U+0435) as 'e': exactly
-/// the two characters an operator most needs to see. `escape_default` escapes those as `\u{...}`.
+/// non-ASCII alone, rendering Cyrillic 'е' (U+0435) as 'e' and Greek omicron (U+03BF) as 'o': the
+/// look-alikes an operator most needs to see. `escape_default` escapes those as `\u{...}`.
 ///
 /// Every operator-supplied value the startup output prints goes through this one function: the
 /// offender lists in the refusal here and the MAINNET ARMED banner, the per-option and per-backend
@@ -175,6 +175,34 @@ fn is_placeholder_variant(network: &str) -> bool {
 /// legible in one message and lying in the next.
 pub fn legible(value: &str) -> String {
     format!("\"{}\"", value.escape_default())
+}
+
+/// A string a client sent, as a refusal quotes it back to that client: cut to
+/// [`crate::telemetry::MAX_MODEL_BYTES`], then rendered through [`legible`], with `...` after the
+/// closing quote when the cut dropped anything.
+///
+/// The escaping shows a look-alike, a control or a bidi override as what it is. The cut bounds a
+/// reason that a re-challenge carries in both its body and its `PAYMENT-REQUIRED` header, and that
+/// escaping alone would lengthen several times over; the marker keeps a prefix from reading as the
+/// whole value.
+pub(crate) fn client_text(value: &str) -> String {
+    let (kept, cut) = client_bounded(value);
+    format!("{}{cut}", legible(&kept))
+}
+
+/// A JSON value a client sent where a string was expected, as a refusal quotes it back: its JSON,
+/// cut and escaped as [`client_text`] does, but unquoted, so `5` and `"5"` read differently.
+pub(crate) fn client_json(value: &serde_json::Value) -> String {
+    let (kept, cut) = client_bounded(&value.to_string());
+    format!("{}{cut}", kept.escape_default())
+}
+
+/// `value` cut to [`crate::telemetry::MAX_MODEL_BYTES`], and the marker to print after it: `...` if
+/// the cut dropped anything, else nothing.
+fn client_bounded(value: &str) -> (String, &'static str) {
+    let kept = crate::telemetry::bounded_model(value.to_owned());
+    let cut = if kept.len() < value.len() { "..." } else { "" };
+    (kept, cut)
 }
 
 /// An operator-supplied URL with every part that could carry a credential removed: the userinfo
