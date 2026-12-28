@@ -58,8 +58,8 @@ pub struct ExactPayload {
 // operator values (#94). `{:?}` escapes only what is unprintable, so it would print a Cyrillic e
 // (U+0435) or a Greek omicron (U+03BF) literally, and those are what a reader comparing a refused
 // value against the expected one most needs to see. A value the operator configured is held as
-// `OperatorText`; one the client sent (a mismatch's `got`) or one that may come from either side
-// (`BadUint`'s `value`) stays a `String` and goes through `legible`.
+// `OperatorText`; one the client sent (a mismatch's `got`, `BadHex`'s input) or one that may come
+// from either side (`BadUint`'s `value`) goes through `legible`.
 #[derive(Debug, PartialEq, thiserror::Error)]
 pub enum VerifyError {
     #[error("payload.{field} is missing")]
@@ -80,7 +80,9 @@ pub enum VerifyError {
     #[error("payload.{field} is not a decimal uint256: {}", legible(.value))]
     BadUint { field: &'static str, value: String },
 
-    #[error("payload.{field} is not valid hex of the expected length: {source}")]
+    /// `eip3009` keeps the malformed input verbatim and prints it bare, so it is rendered here
+    /// instead, through `legible`, rather than through `source`'s own Display.
+    #[error("payload.{field} is {}", malformed_hex(.source))]
     BadHex { field: &'static str, source: eip3009::Eip3009Error },
 
     /// The advertised asset could not be read as a 20-byte contract address, so no EIP-712 domain
@@ -386,6 +388,17 @@ pub fn render_domain(domain: &Eip712Domain) -> String {
         domain.chain_id,
         render_address(&domain.verifying_contract)
     )
+}
+
+/// What a [`VerifyError::BadHex`] says about its input. Only `Eip3009Error::Hex` reaches it — the
+/// hex decoders return nothing else — and that carries the client's text, which prints escaped.
+fn malformed_hex(error: &eip3009::Eip3009Error) -> String {
+    match error {
+        eip3009::Eip3009Error::Hex(value) => {
+            format!("not valid hex of the expected length: {}", legible(value))
+        }
+        other => other.to_string(),
+    }
 }
 
 fn hex_string<'a>(object: &'a Value, field: &'static str) -> Result<&'a str, VerifyError> {
@@ -834,6 +847,25 @@ mod decode_tests {
     fn a_malformed_uint_prints_non_ascii_escaped() {
         let message =
             VerifyError::BadUint { field: "amount", value: "10000\u{435}".to_string() }.to_string();
+        assert!(message.contains(r"\u{435}"), "not escaped; got:\n{message}");
+        assert!(!message.contains('\u{435}'), "printed literally; got:\n{message}");
+    }
+
+    /// A malformed hex field is the client's own text, kept verbatim by `eip3009`, and the refusal a
+    /// client gets back for it prints that text escaped, as `BadUint` beside it does.
+    #[test]
+    fn a_malformed_hex_field_prints_non_ascii_escaped() {
+        let payload = payload_with(serde_json::json!({
+            "from": "0x00000000000000000000000000000000000000a\u{435}",
+            "to": "0x00000000000000000000000000000000000000bb",
+            "value": "10000",
+            "validAfter": "0",
+            "validBefore": "1",
+            "nonce": "0x0000000000000000000000000000000000000000000000000000000000000001",
+        }));
+
+        let message = parse_exact_payload(&payload).expect_err("not hex").to_string();
+        assert!(message.contains("payload.from is not valid hex"), "got:\n{message}");
         assert!(message.contains(r"\u{435}"), "not escaped; got:\n{message}");
         assert!(!message.contains('\u{435}'), "printed literally; got:\n{message}");
     }
