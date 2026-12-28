@@ -39,6 +39,7 @@
 //! the dead end this crate exists to help someone out of.
 
 use eip3009::{decode_hex_array, Authorization, Eip712Domain};
+use obolus::operator_text::OperatorText;
 use obolus::x402::{parse_atomic_amount, PaymentPayload, PaymentRequirements};
 use serde_json::Value;
 
@@ -51,6 +52,12 @@ pub struct ExactPayload {
 
 // Not `Clone`: two variants carry an `eip3009::Eip3009Error`, which isn't. Nothing needs to clone a
 // refusal — it is produced once and rendered once.
+//
+// The asset, payTo and network that make an offered option unusable are the operator's, so they are
+// held as `OperatorText` and print escaped, non-ASCII included, as the startup output prints every
+// other operator value (#94). `{:?}` would print a Cyrillic e (U+0435) or a U+00A0 literally, and
+// those are what an operator reading a refused value most needs to see. The mismatch variants'
+// `want` is still a `String`: those are request-time messages, and #94 reaches them later.
 #[derive(Debug, PartialEq, thiserror::Error)]
 pub enum VerifyError {
     #[error("payload.{field} is missing")]
@@ -77,11 +84,11 @@ pub enum VerifyError {
     /// The advertised asset could not be read as a 20-byte contract address, so no EIP-712 domain
     /// can be built and nothing can be verified against it.
     #[error(
-        "cannot verify against advertised asset {asset:?}: it is not a 20-byte contract address, \
+        "cannot verify against advertised asset {asset}: it is not a 20-byte contract address, \
          and the asset IS the EIP-712 verifyingContract, so there is no domain to check a \
          signature under"
     )]
-    UnusableAsset { asset: String },
+    UnusableAsset { asset: OperatorText },
 
     /// The advertised `payTo` could not be read as a 20-byte recipient address, so no correct client
     /// can build an authorization naming it as the destination.
@@ -90,27 +97,27 @@ pub enum VerifyError {
     /// explains itself by saying the asset *is* the `verifyingContract`, which is false of `payTo`
     /// and sends a reader looking at their domain configuration for a fault that is not there.
     #[error(
-        "cannot use advertised payTo {pay_to:?}: it is not a 20-byte recipient address, so an \
+        "cannot use advertised payTo {pay_to}: it is not a 20-byte recipient address, so an \
          EIP-3009 authorization has no destination to name and this resource cannot be paid"
     )]
-    UnusablePayTo { pay_to: String },
+    UnusablePayTo { pay_to: OperatorText },
 
     /// The advertised network is not `eip155:<chain-id>`, so it names no EVM chain id.
     #[error(
-        "cannot verify against advertised network {network:?}: offline EIP-3009 verification needs \
+        "cannot verify against advertised network {network}: offline EIP-3009 verification needs \
          an EVM chain id for the EIP-712 domain, which only a CAIP-2 \"eip155:<chain-id>\" \
          identifier carries"
     )]
-    UnusableNetwork { network: String },
+    UnusableNetwork { network: OperatorText },
 
     /// The offered option's `extra` has no usable `name` or `version`. Startup refuses such an EVM
     /// option (`obolus::config::validated_option`), so reaching this means an option was built some
     /// other way.
     #[error(
-        "cannot verify against the option on {network:?}: its extra has no non-empty string \
+        "cannot verify against the option on {network}: its extra has no non-empty string \
          {key:?}, and that is half of the EIP-712 domain a signature is checked under"
     )]
-    MissingTokenDomain { network: String, key: &'static str },
+    MissingTokenDomain { network: OperatorText, key: &'static str },
 
     #[error("payment names scheme {got:?}; this resource is advertised as {want:?}")]
     SchemeMismatch { got: String, want: String },
@@ -207,7 +214,7 @@ pub fn domain_for(requirements: &PaymentRequirements) -> Result<Eip712Domain, Ve
             .filter(|value| !value.trim().is_empty())
             .map(str::to_string)
             .ok_or_else(|| VerifyError::MissingTokenDomain {
-                network: requirements.network.clone(),
+                network: OperatorText::new(requirements.network.clone()),
                 key,
             })
     };
@@ -216,7 +223,9 @@ pub fn domain_for(requirements: &PaymentRequirements) -> Result<Eip712Domain, Ve
         version: token_field("version")?,
         chain_id,
         verifying_contract: decode_hex_array::<20>(&requirements.asset)
-            .map_err(|_| VerifyError::UnusableAsset { asset: requirements.asset.clone() })?,
+            .map_err(|_| VerifyError::UnusableAsset {
+                asset: OperatorText::new(requirements.asset.clone()),
+            })?,
     })
 }
 
@@ -240,7 +249,9 @@ fn window_field(object: &Value, field: &'static str) -> Result<u64, VerifyError>
 /// anything here would have looked at the result.
 pub fn pay_to_of(requirements: &PaymentRequirements) -> Result<[u8; 20], VerifyError> {
     decode_hex_array::<20>(&requirements.pay_to)
-        .map_err(|_| VerifyError::UnusablePayTo { pay_to: requirements.pay_to.clone() })
+        .map_err(|_| VerifyError::UnusablePayTo {
+            pay_to: OperatorText::new(requirements.pay_to.clone()),
+        })
 }
 
 /// The EVM chain id a CAIP-2 network identifier names.
@@ -252,7 +263,7 @@ pub fn chain_id_of(network: &str) -> Result<u64, VerifyError> {
     network
         .strip_prefix("eip155:")
         .and_then(|reference| reference.parse::<u64>().ok())
-        .ok_or_else(|| VerifyError::UnusableNetwork { network: network.to_string() })
+        .ok_or_else(|| VerifyError::UnusableNetwork { network: OperatorText::new(network) })
 }
 
 /// Does `signature` over this authorization, under this domain, recover to `authorization.from`?

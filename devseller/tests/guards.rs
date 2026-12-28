@@ -998,6 +998,53 @@ fn an_evm_option_is_still_checked_when_its_recipient_is_not_hex_shaped() {
     run.must_have_refused_during_startup();
 }
 
+/// A refused recipient or asset prints escaped, non-ASCII included, as every other operator value
+/// does (#94).
+///
+/// A Cyrillic e (U+0435) in place of the Latin one is the case `{:?}` gets wrong: it escapes
+/// controls but leaves printable non-ASCII literal, so the refusal would show a value that reads as
+/// the operator's intended address. Each value is otherwise well-formed hex, so the confusable is
+/// the only thing wrong with it.
+#[test]
+fn a_refused_recipient_or_asset_prints_non_ascii_escaped() {
+    const CYRILLIC_E: char = '\u{435}';
+    let pay_to = format!("0x000000000000000000000000000000000000d{CYRILLIC_E}ad");
+    let asset = format!("0x00000000000000000000000000000000000000b{CYRILLIC_E}");
+    let cases: [(&[(&str, &str)], &str); 2] = [
+        (
+            &[
+                ("OBOLUS_NETWORK", TESTNET),
+                ("OBOLUS_ASSET", SYNTHETIC_ASSET),
+                ("OBOLUS_PAY_TO", &pay_to),
+                ("OBOLUS_EXTRA", SYNTHETIC_EXTRA),
+                ("OBOLUS_DEV_VERIFY", "accept"),
+            ],
+            "cannot use advertised payTo",
+        ),
+        (
+            &[
+                ("OBOLUS_NETWORK", TESTNET),
+                ("OBOLUS_ASSET", &asset),
+                ("OBOLUS_PAY_TO", SYNTHETIC_PAY_TO),
+                ("OBOLUS_EXTRA", SYNTHETIC_EXTRA),
+                ("OBOLUS_DEV_VERIFY", "verify"),
+            ],
+            "cannot verify against advertised asset",
+        ),
+    ];
+    for (vars, refusal) in cases {
+        let run = exec(vars);
+        run.must_say(refusal);
+        run.must_say(r"\u{435}");
+        assert!(
+            !run.stderr.contains(CYRILLIC_E),
+            "{vars:?} printed the confusable literally; got:\n{}",
+            run.stderr
+        );
+        run.must_have_refused_during_startup();
+    }
+}
+
 /// A non-EVM testnet still boots, recipient shape and all.
 ///
 /// Obolus's pinned allowlist admits nine of them and their recipients are not 20-byte hex, so a
