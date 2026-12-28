@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use super::CodecError;
-use crate::arming::{client_text, legible};
+use crate::arming::{client_json, client_text, legible};
 
 /// The x402 protocol version this module speaks.
 ///
@@ -208,12 +208,13 @@ impl PaymentRequirements {
         for (key, resolved) in [(EXTRA_ASSET_TRANSFER_METHOD, method), (EXTRA_PAYMENT_FLOW, Some(flow))] {
             let Some(named) = theirs.and_then(|extra| extra.get(key)) else { continue };
             if named.as_str().is_none() || named.as_str() != resolved {
-                // The client's value, escaped: a JSON string prints as its text, anything else as
-                // its JSON. `Value`'s own Display leaves non-ASCII and bidi controls literal.
-                let named = client_text(&match named.as_str() {
-                    Some(text) => text.to_string(),
-                    None => named.to_string(),
-                });
+                // The client's value, escaped: a JSON string quoted as its text, anything else as
+                // its JSON, unquoted. `Value`'s own Display leaves non-ASCII and bidi controls
+                // literal.
+                let named = match named.as_str() {
+                    Some(text) => client_text(text),
+                    None => client_json(named),
+                };
                 let expected = match resolved {
                     Some(resolved) => format!("this option resolves to {}", legible(resolved)),
                     None => "this option names none, and obolus knows no default for its scheme and \

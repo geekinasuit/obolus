@@ -1566,17 +1566,26 @@ mod tests {
         let (app, _) = app_with(FakeFacilitator::accepting(), FakeUpstream::streaming());
         let error = re_challenge_reason(app, PaymentRequirements { network, ..requirements() }).await;
         let quoted = format!("\"{}\"", "n".repeat(crate::telemetry::MAX_MODEL_BYTES));
-        assert!(error.contains(&format!(" on {quoted})")), "{error}");
+        // Marked as cut, so the prefix doesn't read as the whole value.
+        assert!(error.contains(&format!(" on {quoted}...)")), "{error}");
         assert!(error.len() < 1_000, "{} bytes", error.len());
+
+        // A value that fits is quoted whole, with no marker.
+        let network = "n".repeat(crate::telemetry::MAX_MODEL_BYTES);
+        let (app, _) = app_with(FakeFacilitator::accepting(), FakeUpstream::streaming());
+        let error = re_challenge_reason(app, PaymentRequirements { network, ..requirements() }).await;
+        assert!(error.contains(&format!(" on {quoted})")), "{error}");
     }
 
     #[tokio::test]
     async fn a_payment_naming_another_flow_has_its_value_printed_escaped() {
         for (named, shown) in [
-            // A string prints as its text.
+            // A string prints quoted, as its text.
             (json!("upfr\u{3bf}nt"), r#""upfr\u{3bf}nt""#),
-            // Anything else prints as its JSON, still escaped.
-            (json!({ "a": "\u{435}\u{202E}" }), r#""{\"a\":\"\u{435}\u{202e}\"}""#),
+            (json!("5"), r#""5""#),
+            // Anything else prints as its JSON, unquoted so its type shows, still escaped.
+            (json!(5), "5"),
+            (json!({ "a": "\u{435}\u{202E}" }), r#"{\"a\":\"\u{435}\u{202e}\"}"#),
         ] {
             let accepted = PaymentRequirements {
                 extra: Some(json!({ "paymentFlow": named })),
