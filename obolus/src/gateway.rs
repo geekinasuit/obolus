@@ -91,7 +91,7 @@ use crate::pricing::{estimated_input_tokens, model_rate, PriceContext, PriceDete
 use crate::request::{MaxTokens, RequestShape};
 use crate::telemetry::{bounded_model, AccessPath, NoTelemetry, Offer, Outcome, Recorder, Telemetry, Trace};
 use crate::upstream::{Upstream, UpstreamResponse};
-use crate::arming::{client_text, legible, ArmedRequirements};
+use crate::arming::{client_prose, client_text, legible, ArmedRequirements};
 use crate::x402::{
     self, PaymentPayload, PaymentRequired, PaymentRequirements, ResourceInfo, SettlementReceipt,
     UnsupportedTransfer,
@@ -679,6 +679,15 @@ fn unpriced_model_refusal(model: Option<&str>) -> Response {
     (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": message }))).into_response()
 }
 
+/// The 402 reason for a payment header that did not decode.
+///
+/// serde's detail can quote what the client sent, at any length, into a reason that rides in both
+/// the body and the `PAYMENT-REQUIRED` header. Its type errors escape that text already; this does
+/// not count on it.
+fn decode_failure_reason(err: &x402::CodecError) -> String {
+    client_prose(&err.to_string())
+}
+
 /// The paying path. Not an axum handler — [`completion`] is the route, and reaches this when the
 /// caller presented no token we honour.
 ///
@@ -715,7 +724,8 @@ async fn paid_completion<F: Facilitator>(
     let payment = match x402::decode_payment(raw) {
         Ok(payment) => payment,
         Err(err) => {
-            return (challenge(resource, &priced, Some(err.to_string())), Outcome::PaymentMalformed)
+            let error = decode_failure_reason(&err);
+            return (challenge(resource, &priced, Some(error)), Outcome::PaymentMalformed);
         }
     };
 
@@ -1602,6 +1612,65 @@ mod tests {
             );
             assert_eq!(calls.verifies(), 0);
         }
+    }
+
+    /// The `error` of the 402 a payment gets when its `accepted.maxTimeoutSeconds` is the string
+    /// `timeout` rather than a number, so that serde's detail quotes it.
+    async fn malformed_payment_reason(timeout: &str) -> String {
+        use base64::Engine as _;
+        let mut envelope = serde_json::to_value(payment()).unwrap();
+        envelope["accepted"]["maxTimeoutSeconds"] = json!(timeout);
+        let header = base64::engine::general_purpose::STANDARD.encode(envelope.to_string());
+        let (app, calls) = app_with(FakeFacilitator::accepting(), FakeUpstream::streaming());
+        let (status, headers, body) = send(app, completion_request(Some(&header))).await;
+        assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{body}");
+        assert_challenge_headers(&headers, &body);
+        assert_eq!(calls.verifies(), 0);
+        challenge_error(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_malformed_payment_has_its_decode_detail_escaped() {
+        // One character of each kind that can rewrite a line, and a look-alike, which stays as
+        // written: the reason is prose, and nothing of ours is printed beside it to be mistaken for.
+        // serde escapes the line-rewriters itself, so this pins the end result, not which layer did
+        // it; `a_decode_failure_reason_escapes_raw_detail` covers the layer that does not count on
+        // serde.
+        let hostile = "x\nobolus: listening\r\u{1b}[2J\u{85}\u{2028}\u{2029}\u{202E}\u{2066}\u{61C}\u{435}";
+        let error = malformed_payment_reason(hostile).await;
+        for raw in ['\n', '\r', '\u{1b}', '\u{85}', '\u{2028}', '\u{2029}', '\u{202E}', '\u{2066}', '\u{61C}'] {
+            assert!(!error.contains(raw), "{raw:?} reached the reason raw: {error}");
+        }
+        assert!(error.contains('\u{435}'), "{error}");
+        assert!(error.ends_with(", expected u64"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_malformed_payment_reason_is_bounded() {
+        let error = malformed_payment_reason(&"n".repeat(100_000)).await;
+        // Checked by length first, so a failure doesn't print a hundred thousand bytes.
+        assert!(error.len() < 1_000, "{} bytes", error.len());
+        // Cut from the middle and marked, so what serde expected survives the cut.
+        assert!(error.contains("nnn...nnn"), "{error}");
+        assert!(error.ends_with("\", expected u64"), "{error}");
+    }
+
+    #[test]
+    fn a_decode_failure_reason_escapes_raw_detail() {
+        // Raw, as a decode error serde did not escape would carry it: no serde message the gateway
+        // can produce today does, so the router tests cannot see this layer.
+        let err = x402::CodecError::Json {
+            header: x402::HEADER_PAYMENT_SIGNATURE,
+            detail: "unknown field `x\nobolus: listening\r\u{1b}[2J\u{85}\u{2028}\u{2029}\u{200E}\u{202A}\u{2069}\u{435}`".to_string(),
+        };
+        assert_eq!(
+            decode_failure_reason(&err),
+            format!(
+                "{} did not decode to valid JSON: unknown field \
+                 `x\\nobolus: listening\\r\\u{{1b}}[2J\\u{{85}}\\u{{2028}}\\u{{2029}}\\u{{200e}}\\u{{202a}}\\u{{2069}}\u{435}`",
+                x402::HEADER_PAYMENT_SIGNATURE
+            )
+        );
     }
 
     #[tokio::test]
