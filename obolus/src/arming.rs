@@ -56,7 +56,7 @@
 //! answer.
 
 use crate::config::OperatorOffer;
-use crate::operator_text::OperatorText;
+use crate::operator_text::{EscapedProse, OperatorText};
 
 /// The default `network` when an operator has configured none: deliberately not a real CAIP-2 id, so
 /// that if it ever reached a chain it would fail there rather than pay a stranger.
@@ -195,6 +195,38 @@ pub(crate) fn client_text(value: &str) -> String {
 pub(crate) fn client_json(value: &serde_json::Value) -> String {
     let (kept, cut) = client_bounded(&value.to_string());
     format!("{}{cut}", kept.escape_default())
+}
+
+/// A message that quotes client text inside wording of its own, as a refusal returns it to that
+/// client: bounded to [`crate::telemetry::MAX_MODEL_BYTES`], then rendered through
+/// [`EscapedProse`].
+///
+/// For prose, where [`client_text`] would quote the whole message and escape every non-ASCII
+/// character in it, garbling the wording around the value. A serde error is the case in point.
+/// [`EscapedProse`] escapes what can break or rewrite a line and leaves the rest as written, a
+/// look-alike included: it is meant for text where nothing of ours is printed beside the client's
+/// for a look-alike to be mistaken for.
+///
+/// Text over the bound is cut from the middle, not the end: the first three quarters of the bound
+/// and the last quarter are kept, with `...` between them. The client's text sits mid-message, and
+/// the end is where a serde error says what it expected (`, expected u64`), the one part a client
+/// can act on.
+pub(crate) fn client_prose(text: &str) -> String {
+    let limit = crate::telemetry::MAX_MODEL_BYTES;
+    if text.len() <= limit {
+        return EscapedProse::new(text).to_string();
+    }
+    let mut head = limit - limit / 4;
+    while !text.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = text.len() - limit / 4;
+    while !text.is_char_boundary(tail) {
+        tail += 1;
+    }
+    // Escaping works a character at a time, so escaping the halves apart equals escaping them
+    // together.
+    format!("{}...{}", EscapedProse::new(&text[..head]), EscapedProse::new(&text[tail..]))
 }
 
 /// `value` cut to [`crate::telemetry::MAX_MODEL_BYTES`], and the marker to print after it: `...` if
@@ -965,6 +997,45 @@ mod tests {
 
     fn shown(url: &str) -> String {
         RedactedUrl::new(url).to_string()
+    }
+
+    #[test]
+    fn client_prose_escapes_what_rewrites_a_line_and_leaves_the_rest() {
+        // Raw, as no serde message the gateway can produce today carries them: through the router,
+        // serde's own `{:?}` would escape these before this function saw them.
+        let text = "unknown field `x\nobolus: listening\r\u{1b}[2J\u{85}\u{2028}\u{2029}\u{202E}\u{2066}\u{61C}`";
+        assert_eq!(
+            client_prose(text),
+            r"unknown field `x\nobolus: listening\r\u{1b}[2J\u{85}\u{2028}\u{2029}\u{202e}\u{2066}\u{61c}`"
+        );
+        // Ordinary text, a look-alike and serde's quotes included, is left as written.
+        let ordinary = "invalid type: string \"t\u{435}n\", expected u64 — “fine”";
+        assert_eq!(client_prose(ordinary), ordinary);
+    }
+
+    #[test]
+    fn client_prose_is_cut_from_the_middle_and_marked_as_cut() {
+        let limit = crate::telemetry::MAX_MODEL_BYTES;
+        let text = format!("{}{}", "h".repeat(limit), "t".repeat(limit));
+        assert_eq!(
+            client_prose(&text),
+            format!("{}...{}", "h".repeat(limit - limit / 4), "t".repeat(limit / 4))
+        );
+        // Text that fits is kept whole, with no marker.
+        assert_eq!(client_prose(&"n".repeat(limit)), "n".repeat(limit));
+        assert_eq!(client_prose(&"n".repeat(limit + 1)).len(), limit + "...".len());
+    }
+
+    #[test]
+    fn client_prose_cuts_only_at_character_boundaries() {
+        // Two-byte characters between one-byte ends: every boundary inside sits at an odd offset,
+        // and both cut points (192, and 514 - 64 = 450) are even, so neither lands on one.
+        let limit = crate::telemetry::MAX_MODEL_BYTES;
+        let text = format!("x{}y", "\u{435}".repeat(limit));
+        assert_eq!(text.len(), 514);
+        let shown = client_prose(&text);
+        assert!(shown.starts_with('x') && shown.ends_with('y') && shown.contains("..."), "{shown}");
+        assert!(shown.len() <= limit + "...".len(), "{} bytes", shown.len());
     }
 
     #[test]
